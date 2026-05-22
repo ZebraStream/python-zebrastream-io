@@ -15,7 +15,7 @@ from enum import Enum
 
 import aiohttp
 
-from ._age_rt import AgeRTError
+from age_rt import AgeRTError, AgeRTEncoder, AgeAutoDecoder, aiter_encode_chunks, aiter_decode_chunks
 from ._byte_buffer import AsyncByteBuffer
 from ._exceptions import (
     AlreadyStartedError,
@@ -654,9 +654,8 @@ class AsyncWriter:
         # Wrap with encryption if passphrase provided
         if self._passphrase:
             try:
-                from ._age_rt import aiter_encode
-
-                data_chunks = aiter_encode(plaintext_chunks(), self._passphrase)
+                encoder = AgeRTEncoder.from_passphrase(self._passphrase)
+                data_chunks = aiter_encode_chunks(plaintext_chunks(), encoder)
             except AgeRTError as e:
                 raise EncryptionError(
                     message=f"Failed to initialize encryption: {e}",
@@ -1073,9 +1072,8 @@ class AsyncReader:
                     # Wrap with decryption if passphrase provided
                     if self._passphrase:
                         try:
-                            from ._age_rt import aiter_decode_chunks
-
-                            plaintext_chunks = aiter_decode_chunks(data_chunks(), self._passphrase)
+                            decoder = AgeAutoDecoder(passphrase=self._passphrase)
+                            plaintext_chunks = aiter_decode_chunks(data_chunks(), decoder)
                         except AgeRTError as e:
                             raise DecryptionError(
                                 message=f"Failed to initialize decryption: {e}",
