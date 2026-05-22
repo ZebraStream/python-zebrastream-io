@@ -680,7 +680,8 @@ class AsyncWriter:
 
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.put(self._data_stream_url, headers=headers, data=wire_data()) as resp:
+                # Remove aiohttp's default 300s timeout for upload/response
+                async with session.put(self._data_stream_url, headers=headers, data=wire_data(), timeout=None) as resp:
                     line_str = ""
                     async for line in resp.content:
                         # TODO: validate entire control message sequence
@@ -1058,7 +1059,8 @@ class AsyncReader:
             headers["Authorization"] = f"Bearer {self._access_token}"
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.get(self._data_stream_url, headers=headers) as resp:
+                # Remove aiohttp's default 300s timeout for download/response
+                async with session.get(self._data_stream_url, headers=headers, timeout=None) as resp:
                     resp.raise_for_status()
 
                     # Wrap iterator to terminate on empty chunks
