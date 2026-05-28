@@ -100,6 +100,14 @@ AutoFlushDelayOption = Annotated[
     typer.Option("-d", "--auto-flush-delay", help="Automatic flush delay in seconds (0=instant, 1+=timer, omit to disable)"),
 ]
 
+EncryptionModeOption = Annotated[
+    Optional[str],
+    typer.Option(
+        "--encryption-mode",
+        help="Encryption mode when using --passphrase: 'age-rt' (default, variable chunks) or 'age' (standard, fixed 64 KiB blocks)",
+    ),
+]
+
 
 @dataclass
 class StreamArgs:
@@ -112,6 +120,7 @@ class StreamArgs:
     passphrase: Optional[str] = None
     content_type: Optional[str] = None  # write-only
     auto_flush_delay: Optional[int] = None  # write-only
+    encryption_mode: Optional[str] = None  # write-only
 
 
 class StderrFormatter(logging.Formatter):
@@ -377,7 +386,18 @@ def prepare_stream_kwargs(
     delay = args.auto_flush_delay if args.auto_flush_delay is not None else config.get("auto_flush_delay")
     if delay is not None:
         kwargs["auto_flush_delay"] = delay
-    
+
+    # encryption_mode (write mode only): CLI arg > config > "age-rt" default (when passphrase set)
+    if mode == "write":
+        enc_mode = args.encryption_mode or config.get("encryption_mode")
+        if enc_mode is None and kwargs.get("passphrase"):
+            enc_mode = "age-rt"  # CLI default: backward-compatible with existing passphrase users
+        if enc_mode is not None:
+            if enc_mode not in {"age-rt", "age"}:
+                logger.error(f"Invalid encryption_mode '{enc_mode}'. Must be 'age-rt' or 'age'.")
+                sys.exit(EXIT_USAGE_ERROR)
+            kwargs["encryption_mode"] = enc_mode
+
     # Extract command from config if present (string format only)
     config_command = None
     if "command" in config:
@@ -506,6 +526,7 @@ def write(
         typer.Option("-c", "--content-type", help="Content-Type HTTP header for the stream"),
     ] = None,
     auto_flush_delay: AutoFlushDelayOption = None,
+    encryption_mode: EncryptionModeOption = None,
     unbuffered_input: Annotated[
         bool,
         typer.Option(
@@ -547,7 +568,7 @@ def write(
 
     # Prepare SDK kwargs using global options (resolves stream_path from config if needed)
     resolved_stream_path, kwargs, config_command = prepare_stream_kwargs(
-        StreamArgs(stream_path, connect_url, connect_timeout, access_token, passphrase, content_type, auto_flush_delay),
+        StreamArgs(stream_path, connect_url, connect_timeout, access_token, passphrase, content_type, auto_flush_delay, encryption_mode),
         global_opts,
         StreamMode.WRITE,
         config,  # Pass the config we already loaded

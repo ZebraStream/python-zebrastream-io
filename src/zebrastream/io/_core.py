@@ -15,7 +15,7 @@ from enum import Enum
 
 import aiohttp
 
-from age_rt import AgeRTError, AgeRTEncoder, AgeAutoDecoder, aiter_encode_chunks, aiter_decode_chunks
+from age_rt import AgeRTError, AgeRTEncoder, AgeEncoder, AgeAutoDecoder, aiter_encode_chunks, aiter_decode_chunks
 from ._byte_buffer import AsyncByteBuffer
 from ._exceptions import (
     AlreadyStartedError,
@@ -311,6 +311,7 @@ class AsyncWriter:
     _eof_sent: bool
     _passphrase: str | None
     _auto_flush_delay: int | None
+    _encryption_mode: typing.Literal["age-rt", "age"] | None
 
     @property
     def stream_path(self) -> str:
@@ -328,6 +329,7 @@ class AsyncWriter:
         write_buffer_size: int = 65536,
         transfer_buffer_multiplier: int = 10,
         auto_flush_delay: int | None = None,
+        encryption_mode: typing.Literal["age-rt", "age"] | None = None,
     ) -> None:
         """
         Initialize an asynchronous ZebraStream writer.
@@ -358,6 +360,11 @@ class AsyncWriter:
                 following a flush. Set to 0 for instant flush on every write (disables write buffering).
                 Set to 1+ for timer-based flushing. Set to None (default) to disable time-based flushing.
                 Note: auto_flush_delay=0 is the most efficient instant-flush mechanism.
+            encryption_mode (str, optional): Encryption algorithm when passphrase is set.
+                Must be 'age-rt' (variable-size chunks, age-rt format) or 'age' (fixed 64 KiB
+                blocks, standard age v1 format). Required if passphrase is provided; omit when
+                not using encryption. With 'age', flush() moves data to the transfer buffer but
+                network delivery only occurs once a full 64 KiB block has accumulated.
         """
         self._stream_path = stream_path
         self._access_token = access_token
@@ -372,6 +379,15 @@ class AsyncWriter:
                 f"auto_flush_delay must be >= 0 (seconds) or None to disable, got {auto_flush_delay}. "
                 "Use 0 for instant flush on every write, 1+ for timer-based flushing."
             )
+        if encryption_mode is not None and encryption_mode not in {"age-rt", "age"}:
+            raise ValueError(
+                f"encryption_mode must be 'age-rt' or 'age', got {encryption_mode!r}"
+            )
+        if passphrase is not None and encryption_mode is None:
+            raise ValueError(
+                "encryption_mode must be specified when passphrase is set: use 'age-rt' or 'age'"
+            )
+        self._encryption_mode = encryption_mode
         
         # Configure instant flush mode: auto_flush_delay=0 disables write buffering
         # This leverages existing size-check logic without additional overhead
@@ -642,11 +658,18 @@ class AsyncWriter:
             self._auto_flush_task = None
 
     async def _upload(self) -> None:
+        # Select consume method and encoder class based on encryption mode
+        consume = (
+            self._transfer_buffer.consume_exact
+            if self._encryption_mode == "age"
+            else self._transfer_buffer.consume_available
+        )
+        encoder_cls = AgeEncoder if self._encryption_mode == "age" else AgeRTEncoder
+
         async def plaintext_chunks() -> typing.AsyncGenerator[bytes, None]:
             """Yield plaintext chunks from application writes."""
             while True:
-                # Limit chunk size to age's standard 64 KiB for optimal encryption
-                chunk = await self._transfer_buffer.consume_available(AGE_CHUNK_SIZE)
+                chunk = await consume(AGE_CHUNK_SIZE)
                 if not chunk:  # EOF (buffer closed and empty)
                     break
                 yield chunk
@@ -654,7 +677,7 @@ class AsyncWriter:
         # Wrap with encryption if passphrase provided
         if self._passphrase:
             try:
-                encoder = AgeRTEncoder.from_passphrase(self._passphrase)
+                encoder = encoder_cls.from_passphrase(self._passphrase)
                 data_chunks = aiter_encode_chunks(plaintext_chunks(), encoder)
             except AgeRTError as e:
                 raise EncryptionError(

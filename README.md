@@ -71,21 +71,39 @@ with zsfile.open(mode="r", stream_path="/my-stream", access_token=token) as f:
 
 ZebraStream supports passphrase-based end-to-end encryption using an encryption scheme derived from [age](https://age-encryption.org/), a simple and secure file encryption format. When encryption is enabled, data is encrypted on the sender side before transmission and can only be decrypted by receivers with the correct passphrase. Follow the general security descriptions of the age project.
 
+Two encryption modes are available via the `encryption_mode` parameter:
+
+| Mode | Description | Real-time suitability |
+|------|-------------|----------------------|
+| `"age-rt"` | age-rt format — variable-size chunks, sends data as it becomes available | ✅ Suitable for real-time streaming |
+| `"age"` | Standard age v1 format — fixed 64 KiB blocks | ⚠️ **Not suitable for real-time use** (see below) |
+
+> **Standard age (`"age"`) and real-time streaming:** The standard age format requires each encrypted block to be exactly 64 KiB (the final block may be shorter). This means the writer must accumulate a full 64 KiB of plaintext before it can encrypt and transmit a chunk. As a result, `auto_flush_delay` and manual `flush()` calls have no effect on transmission timing — data will not be sent until the buffer reaches 64 KiB or the stream is closed. Use `"age-rt"` for real-time applications such as log streaming, alerts, or interactive pipelines. Use `"age"` only when compatibility with standard age tooling is required and real-time delivery is not needed (e.g. bulk file transfers).
+
 ```python
 import zebrastream.io.file as zsfile
 import time
 
-# Producer - encrypt data before sending
-with zsfile.open(mode="w", stream_path="/my-stream", 
-                 access_token=token, 
-                 passphrase="secret") as f:
+# Producer - real-time streaming with encryption (age-rt mode)
+with zsfile.open(mode="w", stream_path="/my-stream",
+                 access_token=token,
+                 passphrase="secret",
+                 encryption_mode="age-rt") as f:
     f.write("This is")
-    f.flush()
+    f.flush()      # data is transmitted immediately
     time.sleep(10)
     f.write("encrypted data")
 
-# Consumer - decrypt data after receiving
-with zsfile.open(mode="r", stream_path="/my-stream", 
+# Producer - bulk transfer with standard age format
+with zsfile.open(mode="w", stream_path="/my-stream",
+                 access_token=token,
+                 passphrase="secret",
+                 encryption_mode="age") as f:
+    with open("large-file.bin", "rb") as src:
+        f.write(src.read())  # transmitted in 64 KiB blocks
+
+# Consumer - decryption is automatic; both formats are detected
+with zsfile.open(mode="r", stream_path="/my-stream",
                  access_token=token,
                  passphrase="secret") as f:
     for line in f:
@@ -158,6 +176,13 @@ zebrastream write -s /alerts -d 0 -- tail -f /var/log/critical.log
 # Real-time log streaming with timer-based auto-flush (5 seconds)
 zebrastream write -s /my-stream --auto-flush-delay 5 -- tail -f /var/log/app.log
 
+# Encrypted real-time streaming (age-rt, default when passphrase is set)
+zebrastream write -s /my-stream --passphrase secret -- tail -f /var/log/app.log
+zebrastream write -s /my-stream --passphrase secret --encryption-mode age-rt -- tail -f /var/log/app.log
+
+# Encrypted bulk transfer with standard age format (not real-time)
+zebrastream write -s /my-stream --passphrase secret --encryption-mode age < large-file.bin
+
 # Read to stdout
 zebrastream read -s /my-stream > output.txt
 zebrastream read --stream-path /my-stream | tar -xz
@@ -212,6 +237,11 @@ access_token: YOUR_ACCESS_TOKEN
 # Both sender and receiver must use the same passphrase
 # Prefer ZEBRASTREAM_PASSPHRASE env var
 # passphrase: your-secret-passphrase
+
+# Encryption mode (optional, write mode only, requires passphrase)
+# "age-rt": variable-size chunks, suitable for real-time streaming (default when passphrase is set)
+# "age":    standard age v1 format, fixed 64 KiB blocks — NOT suitable for real-time use
+# encryption_mode: age-rt
 
 # Content-Type header (optional, write mode only)
 # content_type: application/octet-stream

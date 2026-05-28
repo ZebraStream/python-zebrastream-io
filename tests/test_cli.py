@@ -808,3 +808,135 @@ def test_read_unbuffered_output_from_config():
         mock_raw.write.assert_called()
     finally:
         Path(temp_file).unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# encryption_mode tests
+# ---------------------------------------------------------------------------
+
+
+def _write_config_file(f, extra_lines=""):
+    f.write("mode: write\n")
+    f.write("stream_path: /enc-stream\n")
+    f.write("access_token: test_token\n")
+    if extra_lines:
+        f.write(extra_lines)
+
+
+def test_encryption_mode_write_flag():
+    """--encryption-mode age with passphrase passes encryption_mode='age' to SDK kwargs."""
+    import tempfile
+    from pathlib import Path
+
+    from zebrastream.io import cli
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+        _write_config_file(f)
+        temp_file = f.name
+
+    try:
+        global_opts = cli.GlobalOptions(config_name=None, config_file=temp_file, log_level="error")
+        _, kwargs, _ = cli.prepare_stream_kwargs(
+            cli.StreamArgs(passphrase="secret", encryption_mode="age"),
+            global_opts,
+            cli.StreamMode.WRITE,
+        )
+        assert kwargs["encryption_mode"] == "age"
+        assert kwargs["passphrase"] == "secret"
+    finally:
+        Path(temp_file).unlink(missing_ok=True)
+
+
+def test_passphrase_without_encryption_mode_defaults_to_agert():
+    """passphrase set but no encryption_mode flag or config key defaults to 'age-rt'."""
+    import tempfile
+    from pathlib import Path
+
+    from zebrastream.io import cli
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+        _write_config_file(f)
+        temp_file = f.name
+
+    try:
+        global_opts = cli.GlobalOptions(config_name=None, config_file=temp_file, log_level="error")
+        _, kwargs, _ = cli.prepare_stream_kwargs(
+            cli.StreamArgs(passphrase="secret"),
+            global_opts,
+            cli.StreamMode.WRITE,
+        )
+        assert kwargs["encryption_mode"] == "age-rt"
+    finally:
+        Path(temp_file).unlink(missing_ok=True)
+
+
+def test_encryption_mode_from_config():
+    """encryption_mode: age in config file with passphrase → kwargs['encryption_mode'] == 'age'."""
+    import tempfile
+    from pathlib import Path
+
+    from zebrastream.io import cli
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+        _write_config_file(f, "passphrase: config_secret\nencryption_mode: age\n")
+        temp_file = f.name
+
+    try:
+        global_opts = cli.GlobalOptions(config_name=None, config_file=temp_file, log_level="error")
+        _, kwargs, _ = cli.prepare_stream_kwargs(
+            cli.StreamArgs(),
+            global_opts,
+            cli.StreamMode.WRITE,
+        )
+        assert kwargs["encryption_mode"] == "age"
+        assert kwargs["passphrase"] == "config_secret"
+    finally:
+        Path(temp_file).unlink(missing_ok=True)
+
+
+def test_encryption_mode_invalid_exits():
+    """Invalid encryption_mode value causes sys.exit(EXIT_USAGE_ERROR)."""
+    import tempfile
+    from pathlib import Path
+
+    from zebrastream.io import cli
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+        _write_config_file(f)
+        temp_file = f.name
+
+    try:
+        global_opts = cli.GlobalOptions(config_name=None, config_file=temp_file, log_level="error")
+        with pytest.raises(SystemExit) as exc_info:
+            cli.prepare_stream_kwargs(
+                cli.StreamArgs(passphrase="secret", encryption_mode="pgp"),
+                global_opts,
+                cli.StreamMode.WRITE,
+            )
+        assert exc_info.value.code == cli.EXIT_USAGE_ERROR
+    finally:
+        Path(temp_file).unlink(missing_ok=True)
+
+
+def test_no_passphrase_no_encryption_mode_not_in_kwargs():
+    """Without passphrase and encryption_mode, encryption_mode is absent from kwargs."""
+    import tempfile
+    from pathlib import Path
+
+    from zebrastream.io import cli
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+        _write_config_file(f)
+        temp_file = f.name
+
+    try:
+        global_opts = cli.GlobalOptions(config_name=None, config_file=temp_file, log_level="error")
+        _, kwargs, _ = cli.prepare_stream_kwargs(
+            cli.StreamArgs(),
+            global_opts,
+            cli.StreamMode.WRITE,
+        )
+        assert "encryption_mode" not in kwargs
+        assert "passphrase" not in kwargs
+    finally:
+        Path(temp_file).unlink(missing_ok=True)
