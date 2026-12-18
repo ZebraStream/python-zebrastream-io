@@ -45,3 +45,8 @@ coverage.xml
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Local / scratch (never commit)
+.env
+.env.*
+nogit/
