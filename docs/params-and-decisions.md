@@ -64,7 +64,8 @@ exposes the same features through `--param`, `--accept-param`, `--reply` and
 keyword-only `params=` and `decide=`. `Accept` and `Reject` are imported from
 `zebrastream.io.file`. There is no `reply=` shortcut: return
 `Accept(reply={...})` from `decide`. Without `decide`, every offer is accepted
-with no reply.
+with no reply. These calls also accept `event_loop=` to share a loop thread;
+see [Event loop thread](event-loop-thread.md).
 
 `decide` is a plain synchronous callable `Offer -> Accept | Reject`. It runs
 on your calling thread while the open blocks. A non-callable, a coroutine

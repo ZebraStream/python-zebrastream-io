@@ -9,6 +9,7 @@ Python IO interface for ZebraStream data streaming services.
 - File-like synchronous interface for ZebraStream data streams
 - Optional end-to-end encryption (age-rt for real-time, standard age for bulk)
 - Peer parameters and an explicit accept/reject decision per connection
+- Optional shared `EventLoopThread` for several synchronous streams
 - Staged async interface (`zebrastream.io.aio`, subject to change)
 - `zebrastream` command-line tool (optional extra)
 
@@ -133,6 +134,23 @@ Peer-supplied values are untrusted text: validate them and never treat them as
 markup, paths or commands. See
 [Params and decisions](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/params-and-decisions.md)
 for the `decide` contract, `auto_confirm` and validation guidance.
+
+#### Sharing one event-loop thread
+
+By default each synchronous stream runs on its own private event-loop thread.
+For many streams, share one:
+
+```python
+import zebrastream.io.file as zsfile
+
+with zsfile.EventLoopThread() as loop:
+    with zsfile.open("wb", stream_path="/a", access_token=token, event_loop=loop) as out:
+        with zsfile.open("rb", stream_path="/b", access_token=token, event_loop=loop) as src:
+            out.write(src.read())
+```
+
+Closing, interpreter exit, fork behaviour and limits are described in
+[EventLoopThread](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/event-loop-thread.md).
 
 ### End-to-End Encryption
 
@@ -306,6 +324,7 @@ list all options.
 - [ZebraStream documentation](https://help.zebrastream.io/)
 - [Error handling](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/error-handling.md)
 - [Params and decisions](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/params-and-decisions.md)
+- [EventLoopThread](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/event-loop-thread.md)
 - [Command-line interface](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/cli.md)
 - [Connect handshake](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/connect-handshake.md)
 - [Changelog](https://github.com/ZebraStream/python-zebrastream-io/blob/main/CHANGELOG.md)

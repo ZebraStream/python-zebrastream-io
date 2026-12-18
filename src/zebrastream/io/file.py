@@ -31,6 +31,9 @@ Key Concepts
 - **Buffering**: Data may be buffered internally; call `flush()` for immediate transmission
 - **Random access**: Use `open_cached()` to buffer the entire stream to a temporary file;
   it can only be used with a `with` statement
+- **Sharing a loop thread**: Create an `EventLoopThread` and pass it as
+  `event_loop=` to share one event-loop thread between streams; the default
+  remains a private loop thread per stream, stopped when the stream closes
 """
 
 import asyncio
@@ -42,10 +45,12 @@ import os
 import queue
 import tempfile
 import threading
+import time
 import weakref
 from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
 from concurrent.futures import CancelledError as _FutureCancelledError
 from concurrent.futures import Future, InvalidStateError
+from concurrent.futures import TimeoutError as _FutureTimeoutError
 from contextlib import AbstractAsyncContextManager, contextmanager, suppress
 from typing import IO, TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, overload
 
@@ -71,7 +76,7 @@ from ._exceptions import (
 if TYPE_CHECKING:
     from typing_extensions import Buffer
 
-__all__ = ["Accept", "Reader", "Reject", "Writer", "open", "open_cached", "seekable_from_stream"]
+__all__ = ["Accept", "EventLoopThread", "Reader", "Reject", "Writer", "open", "open_cached", "seekable_from_stream"]
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -124,11 +129,11 @@ def _to_oserror(prefix: str, exc: ZebraStreamError) -> OSError:
     return OSError(message)
 
 
-_LOOP_INSTANCES: weakref.WeakSet["_LoopThread"] = weakref.WeakSet()
-_LOOP_INSTANCES_LOCK = threading.Lock()
+_EVENT_LOOP_INSTANCES: weakref.WeakSet["EventLoopThread"] = weakref.WeakSet()
+_EVENT_LOOP_INSTANCES_LOCK = threading.Lock()
 
 
-def _loop_thread_main(
+def _event_loop_thread_main(
     holder: dict[str, Any],
     ready: threading.Event,
     errors: list[BaseException],
@@ -152,60 +157,123 @@ def _loop_thread_main(
             logger.debug("Event loop thread exited with an error", exc_info=True)
 
 
-def _stop_loop_portal(portal: Any, thread: threading.Thread | None) -> None:
+def _remaining(deadline: float | None) -> float | None:
+    """Return seconds left until ``deadline`` (``None`` means no deadline)."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def _stop_event_loop_portal(portal: Any, thread: threading.Thread | None, deadline: float | None = None) -> None:
     """Stop a running blocking portal and join its loop thread."""
     try:
-        portal.call(portal.stop, True)
+        portal.start_task_soon(portal.stop, True).result(_remaining(deadline))
+    except _FutureTimeoutError:  # an alias of ``TimeoutError`` only on 3.11+
+        pass
     except RuntimeError:
-        pass  # the portal is already stopped
+        # Either the portal is already stopped, or we are on its loop thread
+        # (public close() refuses that; the destructor hands off instead).
+        pass
     except Exception:
         logger.exception("Error stopping event loop portal")
     if thread is not None and thread is not threading.current_thread():
-        thread.join()
+        thread.join(_remaining(deadline))
 
 
-class _InFlightCall:
-    """One cancellable call in flight on a stream's event loop thread."""
-
-    __slots__ = ("scope", "cancelled")
-
-    def __init__(self) -> None:
-        self.scope: anyio.CancelScope | None = None
-        self.cancelled = False
+def _close_event_loop_in_background(loop: "EventLoopThread") -> None:
+    """Run ``loop.close()`` on a fresh daemon thread (for ``__del__`` on the loop thread)."""
+    try:
+        loop.close()
+    except Exception:
+        logger.debug("Error closing event loop thread in background", exc_info=True)
 
 
-class _LoopThread:
-    """A stream's private background asyncio event-loop thread.
+def _create_private_event_loop() -> "EventLoopThread":
+    loop = EventLoopThread()
+    loop._auto_close = True
+    return loop
 
-    Tracks the stream's own in-flight cancellable calls so closing or aborting
-    the stream cancels only its own calls.  ``close()`` is idempotent and stops
-    the thread.
+
+class EventLoopThread:
+    """One background asyncio event-loop thread shared by synchronous streams.
+
+    Construction is lazy: no thread is started until the first stream takes a
+    lease on this object (for example by passing ``event_loop=`` to
+    :func:`open`, :class:`Reader`, :class:`Writer` or :func:`open_cached`).
+    The thread is named ``zebrastream-io-loop`` and runs the asyncio loop used
+    by every stream leased to it.
+
+    Streams keep their loop alive through strong references; the loop keeps
+    only weak references to its streams.  ``close()`` is final and idempotent:
+    still-open streams are aborted (no EOF is sent) and a warning is logged,
+    then the loop thread is stopped.  A concurrent second ``close()`` waits
+    for the first one to finish (except on the loop thread itself, which never
+    blocks on its own close).  A later new stream on the closed loop raises
+    ``RuntimeError("event loop thread is closed")``.
+
+    Closing cancels this loop's in-flight stream calls and waits for them to
+    finish, bounded by ``close(timeout=10.0)`` by default.  A call that ignores
+    cancellation longer than ``timeout`` is abandoned with a warning; pass
+    ``timeout=None`` to wait without a bound.
+
+    All streams on one ``EventLoopThread`` share one event loop, so their loop
+    work runs serially in that one thread (including CPU-heavy work such as
+    age decryption).  Spread CPU-heavy streams over several ``EventLoopThread``
+    objects; there is no automatic pool.
+
+    The thread is started on first use, so an ``EventLoopThread`` created at
+    import time (a module global, or a client attribute) is fork-safe.  After
+    ``os.fork()``, pre-fork streams are marked closed in the child and send
+    nothing; the child copy of the loop starts a fresh thread on its first new
+    stream unless it was explicitly closed before the fork.  The parent's
+    streams and loop are unaffected.
+
+    Examples::
+
+        with EventLoopThread() as loop:
+            with open("wb", stream_path="/a", event_loop=loop) as out:
+                with open("rb", stream_path="/b", event_loop=loop) as src:
+                    out.write(src.read())
     """
 
-    _owner: weakref.ReferenceType[Any]
     _lock: threading.Lock
-    _condition: threading.Condition
     _closed: bool
-    _in_flight: set[_InFlightCall]
+    _close_done: threading.Event
+    _close_deadline: float | None = None
+    _auto_close: bool
+    _tokens: set[object]
+    _managers: weakref.WeakSet[Any]
     _portal: Any
     _thread: threading.Thread | None
     _loop_thread_id: int | None
 
-    def __init__(self, owner: "_AsyncInstanceManager[Any]") -> None:
-        self._owner = weakref.ref(owner)
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._condition = threading.Condition(self._lock)
         self._closed = False
-        self._in_flight = set()
+        self._close_done = threading.Event()
+        self._auto_close = False
+        self._tokens = set()
+        self._managers = weakref.WeakSet()
         self._portal = None
         self._thread = None
         self._loop_thread_id = None
+        with _EVENT_LOOP_INSTANCES_LOCK:
+            _EVENT_LOOP_INSTANCES.add(self)
 
+    @property
+    def closed(self) -> bool:
+        """Return True once this event loop thread has been closed."""
+        return self._closed
+
+    def _is_loop_thread(self) -> bool:
+        with self._lock:
+            loop_thread_id = self._loop_thread_id
+        return loop_thread_id is not None and threading.get_ident() == loop_thread_id
+
+    def _start_locked(self) -> None:
         holder: dict[str, Any] = {}
         ready = threading.Event()
         errors: list[BaseException] = []
         thread = threading.Thread(
-            target=_loop_thread_main,
+            target=_event_loop_thread_main,
             args=(holder, ready, errors),
             name="zebrastream-io-loop",
             daemon=True,
@@ -214,17 +282,44 @@ class _LoopThread:
         ready.wait()
         if errors:
             thread.join()
-            self._closed = True
             raise errors[0]
         self._portal = holder["portal"]
         self._loop_thread_id = cast(int, holder["thread_id"])
         self._thread = thread
-        with _LOOP_INSTANCES_LOCK:
-            _LOOP_INSTANCES.add(self)
 
-    def _on_loop_thread(self) -> bool:
-        loop_thread_id = self._loop_thread_id
-        return loop_thread_id is not None and threading.get_ident() == loop_thread_id
+    def _lease(self, manager: Any) -> object:
+        """Take a stream lease, starting the loop thread lazily if needed."""
+        token = object()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("event loop thread is closed")
+            if self._portal is None:
+                self._start_locked()
+            self._tokens.add(token)
+            self._managers.add(manager)
+        return token
+
+    def _release(self, token: object) -> None:
+        """Release a stream lease; a private loop stops on its last release."""
+        portal: Any = None
+        thread: threading.Thread | None = None
+        with self._lock:
+            if token not in self._tokens:
+                return
+            self._tokens.discard(token)
+            if not self._tokens and self._auto_close and not self._closed and self._portal is not None:
+                self._closed = True
+                portal = self._portal
+                thread = self._thread
+                self._portal = None
+                self._thread = None
+                self._loop_thread_id = None
+                self._managers.clear()
+        if portal is not None:
+            try:
+                _stop_event_loop_portal(portal, thread)
+            finally:
+                self._close_done.set()
 
     def _running_portal(self) -> Any:
         with self._lock:
@@ -239,16 +334,180 @@ class _LoopThread:
             raise RuntimeError("cannot perform a blocking stream operation from the event loop thread")
         return portal
 
+    def _cancel_call_scope(self, scope: anyio.CancelScope) -> None:
+        """Cancel ``scope`` on the event-loop thread (safe from any thread)."""
+        with self._lock:
+            portal = self._portal
+            loop_thread_id = self._loop_thread_id
+        if portal is None:
+            return
+        try:
+            if threading.get_ident() == loop_thread_id:
+                scope.cancel()
+            else:
+                portal.call(scope.cancel)
+        except RuntimeError:
+            pass
+        except Exception:
+            logger.debug("Failed to cancel in-flight call", exc_info=True)
+
     def _start_task_soon(self, func: Callable[..., Awaitable[Any]], *args: Any) -> "Future[Any]":
         """Start ``func(*args)`` as a task in the loop thread and return its Future."""
         portal = self._running_portal()
         return cast("Future[Any]", portal.start_task_soon(func, *args))
 
+    def _call(self, callable: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a callable on the event-loop thread from a calling thread."""
+        portal = self._running_portal()
+        return cast(Any, portal.call(callable, *args, **kwargs))
+
+    def close(self, timeout: float | None = 10.0) -> None:
+        """Close the loop thread (idempotent and final).
+
+        Still-open streams on this loop are aborted (no EOF is sent) and a
+        warning is logged.  A concurrent second ``close()`` waits for the first
+        to finish, except on the loop thread.  A closed ``EventLoopThread``
+        cannot be used for a new stream.
+
+        Closing cancels in-flight calls and waits for them to finish up to
+        ``timeout`` seconds (default 10.0).  On expiry it logs a WARNING and
+        returns without raising, abandoning the daemon thread; ``timeout=None``
+        waits without a bound.  The loop thread is always stopped, even if an
+        interrupt arrives while streams are being aborted.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        current_id = threading.get_ident()
+        with self._lock:
+            if self._loop_thread_id == current_id:
+                if self._closed:
+                    return
+                raise RuntimeError("cannot close the event loop thread from its own event loop thread")
+            if self._closed:
+                wait = True
+            else:
+                self._closed = True
+                self._close_deadline = deadline
+                wait = False
+                managers = [manager for manager in list(self._managers) if not manager._is_closed]
+        if wait:
+            if not self._close_done.wait(_remaining(deadline)):
+                logger.warning("event loop thread did not stop within %s s; abandoning it", timeout)
+            return
+        try:
+            if managers:
+                logger.warning("Closing event loop thread with %d open stream(s); aborting them", len(managers))
+                for manager in managers:
+                    try:
+                        manager.abort()
+                    except Exception:
+                        logger.exception("Error aborting stream while closing event loop thread")
+        finally:
+            portal: Any = None
+            thread: threading.Thread | None = None
+            with self._lock:
+                portal = self._portal
+                thread = self._thread
+                self._portal = None
+                self._thread = None
+                self._loop_thread_id = None
+                self._tokens.clear()
+                self._managers.clear()
+            try:
+                if portal is not None:
+                    _stop_event_loop_portal(portal, thread, deadline)
+            finally:
+                self._close_done.set()
+        if deadline is not None and time.monotonic() >= deadline:
+            logger.warning("event loop thread did not stop within %s s; abandoning it", timeout)
+
+    def __enter__(self) -> "EventLoopThread":
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        """Stop a loop thread nobody uses any more."""
+        try:
+            if getattr(self, "_closed", True):
+                return
+            logger.debug("Cleaning up EventLoopThread in destructor")
+            if self._is_loop_thread():
+                # Never block the loop thread on its own shutdown; hand the
+                # stop to a short-lived daemon thread instead.
+                threading.Thread(
+                    target=_close_event_loop_in_background,
+                    args=(self,),
+                    name="zebrastream-io-loop-close",
+                    daemon=True,
+                ).start()
+                return
+            self.close()
+        except Exception:
+            logger.debug("Error during EventLoopThread cleanup", exc_info=True)
+
+    def _reset_after_fork(self) -> None:
+        """Reset this loop in a fork child without touching the dead parent thread."""
+        started = self._portal is not None
+        managers = list(self._managers) if started else []
+        self._lock = threading.Lock()
+        self._close_done = threading.Event()
+        if self._closed:
+            self._close_done.set()
+        if started:
+            for manager in managers:
+                try:
+                    manager._mark_closed_after_fork()
+                except Exception:
+                    pass
+        self._managers = weakref.WeakSet()
+        self._tokens = set()
+        self._portal = None
+        self._thread = None
+        self._loop_thread_id = None
+
+
+class _InFlightCall:
+    """One cancellable call in flight on a stream's loop lease."""
+
+    __slots__ = ("scope", "cancelled")
+
+    def __init__(self) -> None:
+        self.scope: anyio.CancelScope | None = None
+        self.cancelled = False
+
+
+class _StreamPortal:
+    """A stream's lease on an :class:`EventLoopThread`.
+
+    Tracks the stream's own in-flight cancellable calls so closing or aborting
+    the stream cancels only its own calls, never another stream's calls on a
+    shared loop thread.  The lease is released when the stream closes.
+    """
+
+    _loop: EventLoopThread
+    _token: object
+    _lock: threading.Lock
+    _condition: threading.Condition
+    _closed: bool
+    _in_flight: set[_InFlightCall]
+
+    def __init__(self, loop: EventLoopThread, token: object) -> None:
+        self._loop = loop
+        self._token = token
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._closed = False
+        self._in_flight = set()
+
+    def _on_loop_thread(self) -> bool:
+        return self._loop._is_loop_thread()
+
     def start_task_soon(self, func: Callable[..., Awaitable[Any]], *args: Any) -> "Future[Any]":
         with self._lock:
             if self._closed:
                 raise ValueError("I/O operation on closed file")
-        return self._start_task_soon(func, *args)
+        return self._loop._start_task_soon(func, *args)
 
     @overload
     def call(self, callable: Callable[..., Awaitable[T]], cancellable: bool, *args: Any, **kwargs: Any) -> T: ...
@@ -262,8 +521,7 @@ class _LoopThread:
         with self._lock:
             if self._closed:
                 raise ValueError("I/O operation on closed file")
-        portal = self._running_portal()
-        return cast(Any, portal.call(callable, *args, **kwargs))
+        return cast(Any, self._loop._call(callable, *args, **kwargs))
 
     def _call_cancellable(
         self,
@@ -296,7 +554,7 @@ class _LoopThread:
             raise StreamClosedError(operation=callable.__name__)
 
         try:
-            future = self._start_task_soon(_run)
+            future = self._loop._start_task_soon(_run)
         except BaseException:
             with self._condition:
                 self._in_flight.discard(record)
@@ -309,25 +567,12 @@ class _LoopThread:
                 logger.debug("Async operation finished before it could be cancelled")
             raise
 
-    def _cancel_call_scope(self, scope: anyio.CancelScope) -> None:
-        """Cancel ``scope`` on the event-loop thread (safe from any thread)."""
-        with self._lock:
-            portal = self._portal
-            loop_thread_id = self._loop_thread_id
-        if portal is None:
-            return
-        try:
-            if threading.get_ident() == loop_thread_id:
-                scope.cancel()
-            else:
-                portal.call(scope.cancel)
-        except RuntimeError:
-            pass
-        except Exception:
-            logger.debug("Failed to cancel in-flight call", exc_info=True)
-
     def close(self) -> None:
-        """Cancel this stream's in-flight calls and stop its loop thread."""
+        """Cancel this stream's in-flight calls and release its loop lease.
+
+        Waits for in-flight calls to finish, bounded by the owning loop's close
+        deadline while the loop is closing.
+        """
         with self._condition:
             if self._closed:
                 return
@@ -338,35 +583,19 @@ class _LoopThread:
             scopes = [record.scope for record in records if record.scope is not None]
         try:
             for scope in scopes:
-                self._cancel_call_scope(scope)
+                self._loop._cancel_call_scope(scope)
+            deadline = self._loop._close_deadline
             with self._condition:
-                while self._in_flight:
-                    self._condition.wait()
+                while self._in_flight and (deadline is None or time.monotonic() < deadline):
+                    self._condition.wait(_remaining(deadline))
         finally:
-            self._stop()
+            self._loop._release(self._token)
 
-    def _stop(self) -> None:
-        with self._lock:
-            portal = self._portal
-            thread = self._thread
-            self._portal = None
-            self._thread = None
-            self._loop_thread_id = None
-        if portal is not None:
-            _stop_loop_portal(portal, thread)
-
-    def _reset_after_fork(self) -> None:
-        """Reset this loop in a fork child without touching the dead parent thread."""
-        owner = self._owner()
-        if owner is not None:
-            owner._mark_closed_after_fork()
+    def _mark_closed_after_fork(self) -> None:
         self._closed = True
         self._in_flight.clear()
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
-        self._portal = None
-        self._thread = None
-        self._loop_thread_id = None
 
 
 _T = TypeVar("_T", AsyncReader, AsyncWriter)
@@ -471,17 +700,18 @@ class _EventLoopClosedError(Exception):
 
 
 class _AsyncInstanceManager(Generic[_T]):
-    """Manages async instance lifecycle on a private event-loop thread.
+    """Manages async instance lifecycle on a leased event-loop thread.
 
     Enters the staged ``open_reader`` / ``open_writer`` async context manager
     inside the stream's event-loop thread and keeps it open for the lifetime of
     the sync object; :meth:`close` exits it cleanly (stop), :meth:`abort` exits
-    it with an exception in flight (abort).  The stream's private loop stops
-    when it closes.
+    it with an exception in flight (abort).  The manager holds a lease on an
+    :class:`EventLoopThread` through a :class:`_StreamPortal`; a private loop
+    stops when its last lease is released, while a shared loop keeps running.
     """
 
     # Instance-level type annotations
-    portal: _LoopThread
+    portal: _StreamPortal
     instance: _T | None
     _is_closed: bool
     _offer: Offer | None
@@ -494,6 +724,7 @@ class _AsyncInstanceManager(Generic[_T]):
         opener: Callable[[_OfferSink], AbstractAsyncContextManager[_T]],
         *,
         decide_bridge: _SyncDecideBridge | None = None,
+        event_loop: EventLoopThread | None = None,
     ) -> None:
         """
         Initialize async instance manager.
@@ -502,6 +733,8 @@ class _AsyncInstanceManager(Generic[_T]):
             opener: Called with an offer sink; returns the async context manager
                 that connects and opens the data phase
             decide_bridge: Optional caller-thread bridge for a sync ``decide``
+            event_loop: Shared event-loop thread to lease; ``None`` creates a
+                private loop thread that stops when this stream closes.
         """
         logger.debug("Initializing AsyncInstanceManager")
 
@@ -512,16 +745,19 @@ class _AsyncInstanceManager(Generic[_T]):
         self._exit_exc = None
         self._task_future = None
 
+        loop = event_loop if event_loop is not None else _create_private_event_loop()
         try:
-            self.portal = _LoopThread(self)
+            token = loop._lease(self)
         except BaseException:
             self._is_closed = True
             raise
+        self.portal = _StreamPortal(loop, token)
 
         try:
             # If this succeeds, object is guaranteed to be fully initialized
             self.instance = self._enter(opener(self._set_offer), decide_bridge)
         except BaseException as exc:
+            closed_from_loop = self._is_closed
             if isinstance(exc, KeyboardInterrupt):
                 # An explicit Ctrl-C is an application cancel: withdraw a pending
                 # offer with a reject before cleanup (_enter has cancelled the task).
@@ -531,6 +767,8 @@ class _AsyncInstanceManager(Generic[_T]):
                 # must not mask the original error.
                 logger.debug("Initialization failed, cleaning up")
             self._finish_failed_init()
+            if closed_from_loop:
+                raise RuntimeError("event loop thread is closed") from exc
             raise
 
     def _set_offer(self, offer: Offer | None) -> None:
@@ -601,6 +839,9 @@ class _AsyncInstanceManager(Generic[_T]):
         self._exit_event = None
         self._exit_exc = None
         self._task_future = None
+        portal = getattr(self, "portal", None)
+        if isinstance(portal, _StreamPortal):
+            portal._mark_closed_after_fork()
 
     def _finish_failed_init(self) -> None:
         self._is_closed = True
@@ -628,13 +869,24 @@ class _AsyncInstanceManager(Generic[_T]):
             self.portal.call(callable=event.set, cancellable=False)
             task_future.result()
         except _FutureCancelledError as cancelled:
-            if isinstance(self.portal, _LoopThread) and self.portal._closed:
+            if isinstance(self.portal, _StreamPortal) and self.portal._loop.closed:
                 raise _EventLoopClosedError("event loop thread closed") from cancelled
             raise
         except RuntimeError as runtime:
-            if isinstance(self.portal, _LoopThread) and self.portal._closed:
+            if isinstance(self.portal, _StreamPortal) and self.portal._loop.closed:
                 raise _EventLoopClosedError("event loop thread closed") from runtime
             raise
+
+    def _withdraw_pending_offer(self) -> None:
+        """Withdraw a held Connect offer when shutting down before the CM was entered."""
+        offer = self._offer
+        if offer is None:
+            return
+        self._offer = None
+        try:
+            self.portal.call(callable=offer.withdraw, cancellable=False)
+        except Exception:
+            logger.debug("Withdrawal while closing an unopened stream failed", exc_info=True)
 
     def _shutdown(self, exc: BaseException | None, debug_message: str) -> None:
         if self._is_closed:
@@ -650,6 +902,8 @@ class _AsyncInstanceManager(Generic[_T]):
                     self._exit(exc)
                 finally:
                     self.instance = None
+            else:
+                self._withdraw_pending_offer()
         finally:
             # Close the portal — must always run, even if exiting the CM
             # raised, otherwise the background event loop thread never
@@ -687,17 +941,17 @@ class _AsyncInstanceManager(Generic[_T]):
 
 
 @atexit.register
-def _cleanup_loop_threads() -> None:
-    """Close every remaining loop thread at interpreter exit."""
+def _cleanup_event_loop_threads() -> None:
+    """Close every remaining event-loop thread at interpreter exit."""
     while True:
-        with _LOOP_INSTANCES_LOCK:
-            instances = list(_LOOP_INSTANCES)
-            _LOOP_INSTANCES.clear()
+        with _EVENT_LOOP_INSTANCES_LOCK:
+            instances = list(_EVENT_LOOP_INSTANCES)
+            _EVENT_LOOP_INSTANCES.clear()
         if not instances:
             return
         for instance in instances:
             try:
-                logger.debug("Emergency cleanup of loop thread")
+                logger.debug("Emergency cleanup of EventLoopThread")
                 # Explicitly call close() for cleanup (idempotent)
                 instance.close()
             except Exception:
@@ -705,17 +959,17 @@ def _cleanup_loop_threads() -> None:
 
 
 def _before_fork() -> None:
-    _LOOP_INSTANCES_LOCK.acquire()
+    _EVENT_LOOP_INSTANCES_LOCK.acquire()
 
 
 def _after_fork_parent() -> None:
-    _LOOP_INSTANCES_LOCK.release()
+    _EVENT_LOOP_INSTANCES_LOCK.release()
 
 
 def _after_fork_child() -> None:
-    global _LOOP_INSTANCES_LOCK
-    _LOOP_INSTANCES_LOCK = threading.Lock()
-    for instance in list(_LOOP_INSTANCES):
+    global _EVENT_LOOP_INSTANCES_LOCK
+    _EVENT_LOOP_INSTANCES_LOCK = threading.Lock()
+    for instance in list(_EVENT_LOOP_INSTANCES):
         try:
             instance._reset_after_fork()
         except Exception:
@@ -788,6 +1042,7 @@ def open(
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
     auto_confirm: bool = False,
+    event_loop: EventLoopThread | None = None,
     **kwargs: Any,
 ) -> "Reader": ...
 @overload
@@ -798,6 +1053,7 @@ def open(
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
     auto_confirm: bool = False,
+    event_loop: EventLoopThread | None = None,
     **kwargs: Any,
 ) -> "Writer": ...
 @overload
@@ -808,6 +1064,7 @@ def open(
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
     auto_confirm: bool = False,
+    event_loop: EventLoopThread | None = None,
     **kwargs: Any,
 ) -> io.TextIOWrapper: ...
 @overload
@@ -818,6 +1075,7 @@ def open(
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
     auto_confirm: bool = False,
+    event_loop: EventLoopThread | None = None,
     **kwargs: Any,
 ) -> IO[Any]: ...
 def open(
@@ -827,6 +1085,7 @@ def open(
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
     auto_confirm: bool = False,
+    event_loop: EventLoopThread | None = None,
     **kwargs: Any,
 ) -> Any:
     """
@@ -846,6 +1105,11 @@ def open(
             decision round trip. Requires ``decide is None``; a non-bool value
             raises ``TypeError`` and ``auto_confirm=True`` with ``decide`` raises
             ``ValueError`` before any network use.
+        event_loop (EventLoopThread | None): Optional shared event-loop thread
+            (:class:`EventLoopThread`) to run this stream on. ``None`` (default)
+            gives the stream a private loop thread that stops when the stream
+            closes. A closed ``EventLoopThread`` raises ``RuntimeError`` before
+            any network use.
         **kwargs (Any): Stream configuration passed to Reader or Writer. These may include:
 
             - stream_path (str, required): The ZebraStream path (e.g., '/my-stream')
@@ -908,9 +1172,10 @@ def open(
             combined with ``decide``.
         TypeError: If ``auto_confirm`` is not a ``bool``, ``decide`` is a
             coroutine function, returns an awaitable or a value other than
-            ``Accept``/``Reject``, or an option is unknown.
-        RuntimeError: If a stream method is called from the event-loop thread
-            itself.
+            ``Accept``/``Reject``, ``event_loop`` is not an ``EventLoopThread``,
+            or an option is unknown.
+        RuntimeError: If ``event_loop`` is closed, or a stream method is called
+            from the event-loop thread itself.
         PermissionError: If authentication or authorization fails (HTTP 401/403).
         TimeoutError: If connection times out, or the counterpart never arrives at
             the data endpoint.
@@ -929,7 +1194,7 @@ def open(
         logger.error(f"Unsupported mode: {mode!r}")
         raise ValueError(f"Unsupported mode: {mode!r}. Supported: 'r', 'rt', 'rb', 'w', 'wt', 'wb'.")
     stream: Reader | Writer = (Reader if mode[0] == "r" else Writer)(
-        params=params, decide=decide, auto_confirm=auto_confirm, **kwargs
+        params=params, decide=decide, auto_confirm=auto_confirm, event_loop=event_loop, **kwargs
     )
     if mode.endswith("b"):
         return stream
@@ -947,6 +1212,7 @@ def open_cached(
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
     auto_confirm: bool = False,
+    event_loop: EventLoopThread | None = None,
     **kwargs: Any,
 ) -> Iterator[IO[Any]]:
     """
@@ -969,6 +1235,9 @@ def open_cached(
             run on the calling thread (see `open()`).
         auto_confirm (bool): If True (default False), let the server skip the
             decision round trip; see `open()`. Requires ``decide is None``.
+        event_loop (EventLoopThread | None): Optional shared event-loop thread to
+            run the reader on; see `open()`. ``None`` (default) uses a private loop
+            thread that stops when the reader closes.
         **kwargs (Any): Stream configuration passed to Reader (see `open()`), e.g.
             stream_path, access_token, connect_timeout.
 
@@ -994,7 +1263,7 @@ def open_cached(
     if mode not in ("rb", "r", "rt"):
         logger.error(f"Unsupported mode for open_cached: {mode!r}")
         raise ValueError(f"Unsupported mode for open_cached: {mode!r}. Supported: 'rb', 'r', 'rt'.")
-    with Reader(params=params, decide=decide, auto_confirm=auto_confirm, **kwargs) as reader:
+    with Reader(params=params, decide=decide, auto_confirm=auto_confirm, event_loop=event_loop, **kwargs) as reader:
         with seekable_from_stream(reader, chunk_size) as tmp:
             if mode == "rb":
                 yield tmp
@@ -1020,6 +1289,7 @@ class _StreamBase(io.BufferedIOBase):
         params: Mapping[str, str] | None = None,
         decide: Callable[[Offer], Accept | Reject] | None = None,
         auto_confirm: bool = False,
+        event_loop: EventLoopThread | None = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -1031,6 +1301,10 @@ class _StreamBase(io.BufferedIOBase):
                 (``Offer -> Accept | Reject``).  Must not be a coroutine function.
             auto_confirm: If True (default False), let the server skip the
                 decision round trip (requires ``decide is None``).
+            event_loop: Optional shared event-loop thread (:class:`EventLoopThread`)
+                to run this stream on.  ``None`` (default) gives the stream a
+                private loop thread that stops when the stream closes.  A closed
+                ``EventLoopThread`` raises ``RuntimeError`` before any network use.
             **kwargs: Options passed to the underlying async stream. These may include:
 
                 - ``stream_path`` (str, required): The ZebraStream path (e.g. ``"/my-stream"``).
@@ -1051,6 +1325,8 @@ class _StreamBase(io.BufferedIOBase):
                   disabled). Set to 0 for instant flush on every write, 1+ for timer-based flushing.
                 - ``encryption_mode`` (str): Writer only; ``"age-rt"`` or ``"age"``.
         """
+        if event_loop is not None and not isinstance(event_loop, EventLoopThread):
+            raise TypeError(f"event_loop must be an EventLoopThread or None, not {type(event_loop).__name__}")
         _check_sync_decide(decide)
         super().__init__()
         kwargs = self._prepare_kwargs(kwargs)
@@ -1065,6 +1341,7 @@ class _StreamBase(io.BufferedIOBase):
                     _offer_sink=sink,
                 ),
                 decide_bridge=bridge,
+                event_loop=event_loop,
             )
         except _MAPPED_ERRORS as e:
             raise _to_oserror("open failed", e) from e
@@ -1086,7 +1363,7 @@ class _StreamBase(io.BufferedIOBase):
 
     def _check_not_loop_thread(self, manager: _AsyncInstanceManager[Any]) -> None:
         portal = manager.portal
-        if isinstance(portal, _LoopThread) and portal._on_loop_thread():
+        if isinstance(portal, _StreamPortal) and portal._on_loop_thread():
             raise RuntimeError("cannot perform a blocking stream operation from the event loop thread")
 
     def _call(self, method_name: str, prefix: str, **kwargs: Any) -> Any:

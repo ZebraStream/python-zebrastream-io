@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `open()`, `open_cached()`, `Reader` and `Writer`. It cannot be combined with
   `decide`; the CLI exits 2 when accept rules, replies or
   `--reject-unknown-params` are configured.
+- `EventLoopThread` in `zebrastream.io.file`, passed as `event_loop=` to
+  `open()`, `open_cached()`, `Reader` and `Writer`, lets synchronous streams
+  share one background event-loop thread. The default is unchanged: each stream
+  gets its own thread, which stops when the stream closes.
 
 ### Changed
 

@@ -4723,8 +4723,9 @@ class AsyncReader(_AsyncDataEndpoint):
 
         Cancels the download task in-flight and returns without waiting for it
         to finish.  The stream manager then cancels its in-flight calls and
-        stops the stream's private event-loop thread: anyio cancels remaining
-        tasks as part of its normal teardown.
+        releases its lease on the event-loop thread: a private loop is stopped
+        and anyio cancels remaining tasks as part of its normal teardown, while
+        a shared :class:`EventLoopThread` keeps running for other streams.
 
         Call this instead of :meth:`stop` when an exception is already
         propagating (e.g. :class:`KeyboardInterrupt`) and a fast exit is
