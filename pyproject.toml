@@ -32,6 +32,7 @@ zebrastream = "zebrastream.io.cli:main"
 ruff = "^0.12.7"
 mypy = "^1.17.1"
 pytest = "^8.0.0"
+poethepoet = "^0.37.0"
 
 [build-system]
 requires = ["poetry-core>=2.0.0"]
@@ -45,11 +46,34 @@ select = ["F", "I", "UP"]
 
 [tool.pytest.ini_options]
 markers = [
-    "integration: live tests that connect to the real relay (deselected by default)",
-    "slow: live tests that take minutes to run (deselected with the integration marker by default)",
+    "integration: live tests that connect to the real relay (deselected by default; see `poe test-live-fast`)",
+    "slow: live tests that take minutes to run (deselected by `poe test-live-fast`; see `poe test-live`)",
 ]
 testpaths = ["tests"]
 addopts = "-m 'not integration'"
+
+# Task runner: `poetry run poe <task>` (or `devbox run poe <task>`).
+# Live tasks read credentials from the environment and fall back to `.env`;
+# see "Development and testing" in the README.
+[tool.poe.tasks]
+lint = { cmd = "ruff check src tests", help = "Ruff lint" }
+format = { cmd = "ruff format src tests", help = "Apply ruff formatting" }
+format-check = { cmd = "ruff format --check src tests", help = "Check ruff formatting" }
+typecheck = { cmd = "mypy -p zebrastream.io", help = "Strict mypy" }
+test = { cmd = "pytest", help = "Offline tests only (no credentials needed)" }
+check = { sequence = ["lint", "format-check", "typecheck", "test"], help = "Lint, format check, typecheck and offline tests" }
+
+[tool.poe.tasks.test-live-fast]
+help = "Live tests against the real relay, without the slow ones"
+cmd = "pytest -m 'integration and not slow'"
+envfile = ".env"
+env = { _ZEBRASTREAM_TEST_E2E = "1" }
+
+[tool.poe.tasks.test-live]
+help = "All live tests, including the slow ones (about 10 minutes)"
+cmd = "pytest -m integration"
+envfile = ".env"
+env = { _ZEBRASTREAM_TEST_E2E = "1" }
 
 [tool.mypy]
 python_version = "3.10"

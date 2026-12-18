@@ -3,8 +3,8 @@
 
 The tests use the private async staged API in ``zebrastream.io._core`` and
 connect to the real ZebraStream relay.  They are selected by the ``integration``
-marker and deselected in the default offline run; run them with
-``pytest -m integration``.
+marker and deselected in the default offline run; ``poe test-live-fast`` runs
+them with the other fast live tests.
 
 Required environment variables (see ``tests/integration_config.py``):
 

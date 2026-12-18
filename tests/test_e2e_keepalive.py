@@ -4,8 +4,10 @@
 These tests are written for a live ZebraStream deployment and are skipped by
 default. They are intentionally not run as part of the normal test suite.
 
-Run them with ``pytest -m integration`` after setting ``_ZEBRASTREAM_TEST_E2E=1``
-and the integration environment variables (see ``tests/integration_config.py``).
+Run them with ``poetry run poe test-live`` (or ``devbox run poe test-live``),
+which sets ``_ZEBRASTREAM_TEST_E2E=1`` and reads the integration environment
+variables (see ``tests/integration_config.py``) from the environment or
+``.env``. ``poe test-live-fast`` skips the ten-minute long-wait test.
 
 Optional variables:
 

@@ -328,6 +328,7 @@ list all options.
 - [Command-line interface](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/cli.md)
 - [Connect handshake](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/connect-handshake.md)
 - [Changelog](https://github.com/ZebraStream/python-zebrastream-io/blob/main/CHANGELOG.md)
+- [Contributing](https://github.com/ZebraStream/python-zebrastream-io/blob/main/CONTRIBUTING.md): development setup and tests
 
 ## License
 MIT License. See [LICENSE](https://github.com/ZebraStream/python-zebrastream-io/blob/main/LICENSE) for details.
