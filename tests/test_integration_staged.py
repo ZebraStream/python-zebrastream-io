@@ -25,11 +25,14 @@ Without the required variables the tests skip from the shared helpers.
 from __future__ import annotations
 
 import asyncio
+import threading
 from functools import partial
+from typing import Any
 
 import pytest
 
 import zebrastream.io._core as _core
+import zebrastream.io.file as zsfile
 from tests._common import cancel, spawn
 from tests._staged_helpers import make_connector, staged_peer
 from tests.integration_config import (
@@ -152,3 +155,81 @@ async def test_shortcut_decide_rejects_first_writer_accepts_second() -> None:
 
     assert decided == [{"table": "secret"}, {"table": "allowed"}]
     assert out_w2.peer_reply == {"ok": "yes"}
+
+
+@pytest.mark.anyio
+async def test_sync_decide_rejects_first_writer_accepts_second() -> None:
+    """A sync ``decide`` rejects the first writer and accepts the second."""
+    stream_path = unique_stream_path("staged-sync-decide")
+    reader_token = read_token()
+    writer_token = write_token()
+    payload = b"second writer data"
+    kwargs = connect_kwargs()
+    kwargs.setdefault("connect_timeout", TIMEOUT_SECONDS)
+
+    def reader_thread() -> dict[str, Any]:
+        caller = threading.get_ident()
+        idents: list[int] = []
+        decided: list[dict[str, str]] = []
+
+        def decide(offer: Offer) -> Accept | Reject:
+            idents.append(threading.get_ident())
+            decided.append(offer.peer_params)
+            if offer.peer_params.get("table") != "allowed":
+                return Reject("table not allowed")
+            return Accept(reply={"ok": "yes"})
+
+        with zsfile.open(
+            "rb",
+            stream_path=stream_path,
+            access_token=reader_token,
+            params={"role": "sync-reader"},
+            decide=decide,
+            **kwargs,
+        ) as r:
+            data = r.read()
+        return {
+            "caller": caller,
+            "idents": idents,
+            "decided": decided,
+            "data": data,
+            "peer_params": r.peer_params,
+        }
+
+    # First writer waits first, so it is rejected by the reader's decide.
+    t_w1 = _spawn(
+        staged_peer(
+            make_connector(stream_path, "write", writer_token, params={"table": "secret"}, **connect_kwargs()),
+            "write",
+            payload=b"nope",
+        )
+    )
+    await asyncio.sleep(1)
+    t_r = _spawn(asyncio.to_thread(reader_thread))
+    try:
+        with pytest.raises(PeerRejectedError) as info:
+            await t_w1
+        assert "table not allowed" in str(info.value)
+        await asyncio.sleep(1)
+        t_w2 = _spawn(
+            staged_peer(
+                make_connector(stream_path, "write", writer_token, params={"table": "allowed"}, **connect_kwargs()),
+                "write",
+                payload=payload,
+            )
+        )
+        try:
+            out_w2, _ = await t_w2
+            result = await t_r
+        finally:
+            await cancel(t_w2)
+    finally:
+        await cancel(t_r)
+        await cancel(t_w1)
+
+    assert result["data"] == payload
+    assert result["decided"] == [{"table": "secret"}, {"table": "allowed"}]
+    assert result["idents"] and set(result["idents"]) == {result["caller"]}
+    assert result["peer_params"] == {"table": "allowed"}
+    assert out_w2.peer_reply == {"ok": "yes"}
+    assert out_w2.peer_params == {"role": "sync-reader"}

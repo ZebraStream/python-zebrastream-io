@@ -21,7 +21,9 @@ Every stream open runs one handshake before any data moves:
 4. **Outcome.** The accept's final answer is a `dispatched` outcome, either with a `transfer` (data URL and one-shot token) or without one (a Connect-only result). A `rejected` answer raises `PeerRejectedError`; a withdrawal by this client raises `WithdrawnError`.
 5. **Transfer.** The client sends `GET` (reader) or `PUT` (writer) to the transfer URL byte for byte, with the token only in `Authorization: Bearer`. A writer's `PUT` also uses `Expect: 100-continue`.
 
-The wire `confirm` mode is always `manual`. The synchronous facade and the CLI accept every offer automatically: they send an accept, and the only reject they send is an explicit withdrawal of their own held accept. Wait `params`, decision `reply` and an explicit accept/reject choice are available in the async API (`zebrastream.io.aio`).
+The wire `confirm` mode is always `manual`. Without a `decide` callback (or CLI acceptance rules), the synchronous facade and the CLI accept every offer automatically: they send an accept, and the only reject they send is an explicit withdrawal of their own held accept.
+
+Wait `params`, decision `reply` and an explicit accept/reject choice are available in the synchronous facade (`params=`/`decide=`), the CLI (`--param`, `--accept-param`, `--reply`) and the async API. See [params and decisions](params-and-decisions.md), [the CLI](cli.md) and [the README](../README.md).
 
 `connect_timeout` bounds *waiting for a peer only*. It is the `connect_timeout` argument of `Connector`, `open_writer`, `open_reader` and the synchronous `zebrastream.io.file` API (`open`, `open_cached`, `Reader`, `Writer`), the `--connect-timeout` CLI option, and the `connect_timeout` config key. An offer that arrives within about two seconds after the deadline is still accepted; one that arrives later is not, and the open raises `ConnectionTimeoutError`. Once a match is accepted the decision is not bound by this deadline: a held accept may stay silent for the decision window plus the server grace, and repeats follow the horizon described above.
 

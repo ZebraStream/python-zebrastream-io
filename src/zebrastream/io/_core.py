@@ -3126,10 +3126,16 @@ class Accept:
 
 @dataclass(frozen=True)
 class Reject:
-    """A ``decide`` result: reject the offer and wait for the next peer."""
+    """A ``decide`` result: reject the offer and wait for the next peer.
+
+    ``message`` and ``retry_after`` are sent on the reject; ``reply`` is an
+    optional parameter map sent as the reject ``reply`` (validated and
+    cap-checked exactly like :meth:`Offer.reject`'s ``reply``).
+    """
 
     message: str | None = None
     retry_after: int | None = None
+    reply: typing.Mapping[str, str] | None = None
 
 
 Decision = typing.Union[Accept, Reject]
@@ -3187,7 +3193,7 @@ async def _open_staged(
                 if inspect.isawaitable(decision):
                     decision = await decision
                 if isinstance(decision, Reject):
-                    await offer.reject(decision.message, retry_after=decision.retry_after)
+                    await offer.reject(decision.message, retry_after=decision.retry_after, reply=decision.reply)
                 elif not isinstance(decision, Accept):
                     raise TypeError(f"decide must return Accept or Reject, not {type(decision).__name__}")
                 else:

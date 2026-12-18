@@ -8,6 +8,7 @@ Python IO interface for ZebraStream data streaming services.
 ## Features
 - File-like synchronous interface for ZebraStream data streams
 - Optional end-to-end encryption (age-rt for real-time, standard age for bulk)
+- Peer parameters and an explicit accept/reject decision per connection
 - Staged async interface (`zebrastream.io.aio`, subject to change)
 - `zebrastream` command-line tool (optional extra)
 
@@ -99,6 +100,40 @@ a `TimeoutError`, and a peer that rejected the connection a
 `ConnectionRefusedError`. The full mapping and the peer-related exceptions are
 in [Error handling](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/error-handling.md).
 
+#### Peer parameters and decisions
+
+Each peer may send a small string-to-string `params` map with its wait and a
+`reply` map with its accept, and the other side can decide whether to accept the
+match. Without a `decide` callable every peer is accepted.
+
+```python
+import zebrastream.io.file as zsfile
+from zebrastream.io.file import Accept, Reject
+
+ALLOWED_TABLES = {"orders", "customers"}
+
+def decide(offer):
+    # offer.peer_params is raw, untrusted peer text: validate before any use.
+    table = offer.peer_params.get("table")
+    if table not in ALLOWED_TABLES:
+        return Reject("table not allowed")
+    return Accept(reply={"table": table, "format": "csv"})
+
+with zsfile.open(mode="rb", stream_path="/my-stream", access_token=token, decide=decide) as reader:
+    print("writer params:", reader.peer_params)
+    data = reader.read()
+
+with zsfile.open(mode="wb", stream_path="/my-stream", access_token=token,
+                 params={"table": "orders"}) as writer:
+    print("reader replied:", writer.peer_reply)
+    writer.write(b"id,total\n1,9.99\n")
+```
+
+Peer-supplied values are untrusted text: validate them and never treat them as
+markup, paths or commands. See
+[Params and decisions](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/params-and-decisions.md)
+for the `decide` contract and validation guidance.
+
 ### End-to-End Encryption
 
 > **⚠️ Experimental:** End-to-end encryption support is currently experimental and subject to change.
@@ -189,6 +224,10 @@ async def consume():
             print(data.decode(), end="")
 ```
 
+Params, replies, `decide` and the staged `Connector` / `Offer` / `Outcome` API
+are covered in
+[Params and decisions](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/params-and-decisions.md).
+
 ### Command-Line Interface
 
 A `zebrastream` CLI is included as an optional extra for streaming data between
@@ -256,7 +295,8 @@ command: tar -xz -C /var/www/app
 zebrastream --config-name deploy read
 ```
 
-Exit codes and the full config reference are in
+Peer parameters, reply templates, `${key}` substitution in commands, exit codes
+and the full config reference are in
 [Command-line interface](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/cli.md).
 `zebrastream --help`, `zebrastream write --help` and `zebrastream read --help`
 list all options.
@@ -265,6 +305,7 @@ list all options.
 
 - [ZebraStream documentation](https://help.zebrastream.io/)
 - [Error handling](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/error-handling.md)
+- [Params and decisions](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/params-and-decisions.md)
 - [Command-line interface](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/cli.md)
 - [Connect handshake](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/connect-handshake.md)
 - [Changelog](https://github.com/ZebraStream/python-zebrastream-io/blob/main/CHANGELOG.md)

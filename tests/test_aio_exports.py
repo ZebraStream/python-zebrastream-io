@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import zebrastream.io._core as core
-from zebrastream.io import aio
+from zebrastream.io import aio, file
 
 EXPECTED = [
     "Accept",
@@ -50,3 +50,10 @@ def test_all_matches_expected_names() -> None:
 def test_every_export_is_the_core_object() -> None:
     for name in EXPECTED:
         assert getattr(aio, name) is getattr(core, name), name
+
+
+def test_file_still_exports_accept_and_reject() -> None:
+    assert file.Accept is core.Accept
+    assert file.Reject is core.Reject
+    assert "Accept" in file.__all__
+    assert "Reject" in file.__all__

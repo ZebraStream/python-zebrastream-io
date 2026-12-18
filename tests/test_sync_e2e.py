@@ -19,12 +19,11 @@ from typing import Any
 
 import pytest
 
-import zebrastream.io.file as zfile
 from tests._common import sync_options, until
 from tests._staged_helpers import connect_once
 from tests.connect_stub import ConnectStub
 from zebrastream.io._core import AsyncReader
-from zebrastream.io.file import Reader, Writer
+from zebrastream.io.file import Writer
 
 pytestmark = pytest.mark.anyio
 
@@ -145,24 +144,3 @@ async def test_unclosed_writer_does_not_hang_interpreter_exit() -> None:
         assert b"opened" in stdout
         assert _puts(stub) == []
         assert all(d.writer_body is None for d in stub._data_sessions.values())
-
-
-@pytest.mark.parametrize("option", ["decide", "params", "reply"])
-@pytest.mark.parametrize(
-    "call",
-    [
-        lambda kw: Writer(**kw),
-        lambda kw: Reader(**kw),
-        lambda kw: zfile.open("wb", **kw),
-        lambda kw: zfile.open("rb", **kw),
-        lambda kw: zfile.open("w", **kw),
-        lambda kw: zfile.open("r", **kw),
-        lambda kw: zfile.open_cached("rb", **kw).__enter__(),
-    ],
-    ids=["Writer", "Reader", "open-wb", "open-rb", "open-w", "open-r", "open_cached"],
-)
-def test_sync_api_rejects_the_params_phase(call: Callable[[dict[str, Any]], Any], option: str) -> None:
-    # The TypeError is raised before any network use (nothing listens on port 1).
-    kwargs: dict[str, Any] = {"stream_path": PATH, "connect_api_url": "http://127.0.0.1:1/v0", option: lambda o: None}
-    with pytest.raises(TypeError, match=option):
-        call(kwargs)

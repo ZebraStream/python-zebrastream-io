@@ -14,12 +14,171 @@ command given after `--`. Global options go before the subcommand:
 output on stderr. See the [README](../README.md) for usage examples.
 
 For the protocol behind these options, see
-[the Connect handshake](connect-handshake.md) and
+[the Connect handshake](connect-handshake.md),
+[params and decisions](params-and-decisions.md), and
 [error handling](error-handling.md).
 
-## Diagnostics
+## Params, reply and templated commands
+
+A *wait* is the Connect request the CLI sends to find or wait for its peer. The
+peer may attach a small map of string parameters to its wait and a reply map to
+its accept.
+
+Both `read` and `write` accept three repeatable, long-only options:
+
+- `--param KEY=VALUE` sends `KEY=VALUE` with each Connect wait (split at the
+  first `=`).
+- `--accept-param KEY=REGEX` accepts a peer only when its wait param `KEY`
+  matches `REGEX` in full (`re.ASCII`, `fullmatch`). Every declared key must
+  match; a missing key is validated as the empty string and undeclared peer
+  keys are ignored unless `--reject-unknown-params` is set. Values must also be
+  at most 4096 UTF-8 bytes and free of control and invisible characters (NUL,
+  CR/LF, ESC, bidi and similar).
+- `--reply KEY=TEMPLATE` sends `KEY=TEMPLATE` in the accept reply (split at
+  the first `=`).
+
+Keys use the protocol grammar `[a-z0-9._-]{1,64}` and may not start with the
+reserved `zs.` prefix. A missing `=`, an invalid or reserved key, or a
+duplicate key exits with code 2 before any network use.
+
+The same three maps can be set in the config file under `params`,
+`accept_params` and `reply` (each a mapping of strings to strings), or in the
+environment as `ZEBRASTREAM_PARAMS__KEY`, `ZEBRASTREAM_ACCEPT_PARAMS__KEY` and
+`ZEBRASTREAM_REPLY__KEY`. The tables are merged per key; precedence is CLI >
+environment > config file.
+
+Values must be strings: quote YAML values that YAML would otherwise parse as
+numbers, booleans or null (for example `"0123"` or `"yes"`). The config loader
+(confuse) converts environment values as YAML and lowercases environment names
+into keys, so write keys in lowercase; quotes stay part of an environment
+value (`ZEBRASTREAM_PARAMS__K='"0123"'` arrives as the 6-character `"0123"`)
+and an empty environment value becomes `None`. Pass such values with
+`--param`, `--accept-param` or `--reply` instead. Keys containing `.` or `-`
+are valid, but shells reject such names in ordinary assignments; set them with
+`env 'ZEBRASTREAM_PARAMS__MY-KEY=value' zebrastream ...`. A non-string value
+exits with code 2 and a hint naming the CLI option to use.
+
+The filters and templates are validated (including the wait-body cap and regex
+syntax) before any network use; any failure exits with code 2. A static
+`--reply` that would exceed the 4096-byte request body cap even with empty
+placeholder values is rejected at startup (exit 2) instead of rejecting every
+peer.
+
+### Rejection and strict params
+
+`--reject-unknown-params` (config `reject_unknown_params`, environment
+`ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=true`; precedence CLI > environment > config
+file) rejects any peer that sends a parameter key not declared with
+`--accept-param`. Keys with the reserved `zs.` prefix are ignored. With no
+`--accept-param`, every non-`zs.` peer key is rejected. The text sent to the
+peer stays `params not accepted`; the local warning names only the first
+undeclared key when it matches the declared-key grammar (sanitized) and never
+a value; an invalid or over-long key is reported with fixed text.
+
+`--reject-unknown-params` can only be switched on from the command line. In
+the config file or environment it accepts `true`/`false`, `yes`/`no`, `on`/`off`
+and `1`/`0` (case-insensitive for the words); a config
+`reject_unknown_params: true` can therefore be turned off with
+`ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=false` (or `0`), which is useful when a
+config file otherwise enables it. Any other value exits with code 2.
+
+A policy rejection sends the fixed message `params not accepted` (peer values
+are never echoed), waits 1 s and waits for the next peer. Policy rejections
+keep waiting within the single `connect_timeout`; without a timeout they wait
+indefinitely. A peer that rejects or withdraws ends the command with exit code
+1.
+
+### Templates
+
+Reply values and command arguments are templates. Command arguments are always
+parsed as templates (previous releases ran commands verbatim):
+
+- `${key}` is replaced with the validated value of a key declared with
+  `--accept-param`; placeholders are allowed in every command position,
+  including `argv[0]` and inside strings passed to `sh -c`. An undeclared
+  `${name}` is a startup error (exit 2) whose message mentions the `$${`
+  escape, as is a malformed `${`. Templates are validated in every mode, so an
+  undeclared placeholder is an error even without `--accept-param`.
+- `$${` produces a literal `${`, so write shell variables in `sh -c` as
+  `$${HOME}`, and a literal `$${` as `$$${`. The escape applies even when no
+  accept rule is declared. A literal `$` directly before a value cannot be
+  written (`$$${a}` renders `$${a}`).
+- Any other `$` is literal, so `awk '{print $1}'` keeps working.
+- `--reply` values use the same placeholder rules and can only reference keys
+  declared with `--accept-param`.
+- Substitution happens per argument after `shlex.split` for a config
+  `command` (or per argument given after `--`), and the process is started
+  without a shell.
+- The regex is the only gate on a value: the policy does not reject a rendered
+  value that starts with `-`. For a value used as a positional argument, start
+  its regex with a letter, digit or `/`, and put `--` before positional
+  placeholders.
+
+Worked example: the reader accepts only writers whose `table` param matches
+`^[a-z_]{1,32}$`, replies with `status=ok`, and runs `tee` with the validated
+value substituted into the output file name:
+
+```bash
+zebrastream read -s /orders --access-token "$TOKEN" \
+    --accept-param 'table=^[a-z_]{1,32}$' \
+    --reply 'status=ok' \
+    -- tee -- '${table}.csv'
+```
+
+The same options work on `write`: `--param` sends the writer's params, while
+`--accept-param` and `--reply` run on the reader's offer, and a config or CLI
+command can use `${key}` in its arguments.
+
+**Caveats for `--accept-param`.** The regex filter checks syntax, not safety.
+These programs and features re-parse their input or interpret it a second time,
+so they rely on the regex alone. A command running `sh -c` with a peer value is
+safe only if the regex is strict:
+
+| Program or feature | Why the regex is all there is |
+|---|---|
+| `sh -c`, `ssh host CMD`, `su -c` | The value becomes shell or remote command text; safe only if the regex is strict |
+| `xargs`, `find -exec sh -c` | Re-parses values as arguments/commands |
+| `python -c` | The value becomes Python source |
+| awk program text | The value is parsed as an awk program |
+| `env`, `sudo`, `nice`, `timeout`, `nohup`, `python ${script}`, `sh ${script}` | A later argument is run as a program; placeholders are allowed in every position, including `argv[0]` |
+| `date +FMT`, `tail +N`, `@file` | Values starting with `+` or `@` are special to some programs |
+| Path traversal (`../`, absolute paths) | The regex is the only check on path values |
+
+- Bound repetition and avoid nested quantifiers in regexes. A catastrophic
+  regex blocks the whole process, network loop included, until it finishes;
+  Ctrl-C interrupts it only on the main thread. Even with `re.ASCII`, `.` and
+  negated character classes match non-ASCII characters.
+- A missing declared key is validated as the empty string, so a `*` or `?`
+  regex also accepts an empty argument (`rm -rf -- /data/${dir}` becomes
+  `/data/`); prefer `+` or bounded repetition such as `{1,N}`.
+- Put `--` before positional placeholders; a rendered value starting with `-`
+  is not rejected, so make the regex for a positional value start with a
+  letter, digit or `/`.
+- Validate values for the consumer that will parse them (SQL parameters, fixed
+  argument positions, allowlists); do not build a re-parsed program from a peer
+  value.
+
+### Diagnostics
 
 Diagnostics go to stderr; stdout carries only stream data.
+
+- After connect, the accepted peer's `params` and `reply` are logged at INFO
+  as `peer param KEY=VALUE` / `peer reply KEY=VALUE`. Keys and values are
+  sanitized and bounded for terminal output, and each map is capped at 32
+  entries (the remainder is summarized). The default log level is `error`, so
+  pass `--log-level info` to see them.
+- A `PeerRejectedError` or `PeerDeclinedTransferError` also logs the peer's
+  reply map at INFO as `peer reply KEY=VALUE`, sanitized and capped the same
+  way.
+- Each policy rejection is logged at WARNING as `Rejected a peer offer:
+  <reason>`, where the reason is fixed text naming only a declared key (for
+  example `param 'table' not accepted`) or, in strict mode, only the first
+  undeclared key when it matches the declared-key grammar (for example
+  `undeclared param 'extra' not accepted`; an invalid or over-long key yields
+  `undeclared param with an invalid key not accepted`); peer values are never
+  logged for a rejection. Use `--log-level warn` or `info` to see the warning.
+- `-t/--connect-timeout` expiry exits with code 4; when a policy rejected
+  offers, the message reports how many (`Policy rejected N peer offer(s).`).
 
 ## Exit codes
 
@@ -27,9 +186,9 @@ Diagnostics go to stderr; stdout carries only stream data.
 |---|---|
 | 0 | Success |
 | 1 | Generic failure, including a peer that rejected or withdrew (`PeerRejectedError`), a peer that declined the transfer (`PeerDeclinedTransferError`), a missing config file, connection failure, Ctrl-C, or another unexpected error |
-| 2 | Usage error: bad option value, missing or mismatched config `mode`, missing stream path |
+| 2 | Usage error: bad option value, missing or mismatched config `mode`, missing stream path, invalid key/regex/template (including an undeclared placeholder), non-string/non-boolean config value, body over cap |
 | 3 | Authentication error (`AuthenticationError`), or no access token configured |
-| 4 | Connect timeout (`ConnectionTimeoutError`) |
+| 4 | Connect timeout (`ConnectionTimeoutError`); includes the rejected-peer count when a policy was active |
 | 5 | Peer disconnected mid-transfer or never arrived (`PeerDisconnectedError`, `PeerNotArrivedError`) |
 | 6 | Producer command exited non-zero (write mode) |
 | 7 | Consumer command exited non-zero (read mode) |
@@ -113,6 +272,26 @@ access_token: YOUR_ACCESS_TOKEN
 # Seconds between server heartbeats; clamped to 10-300 by the server
 # Set to 0 to disable keepalive and automatic reconnect
 # keepalive_interval: 30
+
+# Connect wait params sent with each wait (optional; values must be strings)
+# params:
+#   table: orders
+
+# Accept a peer only when its param matches the regex in full (optional)
+# Declares keys usable as '${key}' in reply values and command arguments
+# accept_params:
+#   table: '^[a-z_]{1,32}$'
+
+# Reply map sent when accepting (optional; values are templates and quoted
+# values such as "0123" or "yes" stay strings)
+# reply:
+#   status: ok
+
+# Reject peers that send undeclared parameter keys (optional, default: false)
+# Reserved 'zs.' keys are ignored
+# Boolean values: true/false, yes/no, on/off, 1/0 (CLI can only switch on;
+# env ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=false overrides a true here)
+# reject_unknown_params: true
 ```
 
 ### Command examples

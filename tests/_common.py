@@ -19,7 +19,8 @@ Created by diffing the copies scattered across ``tests/``:
 * :func:`sigint_when`: the two copies differed only in their docstring; the
   canonical version keeps the richer explanation of why a real SIGINT is used.
 * :func:`sync_options`: the sync-facade keyword-option builders differed only in
-  the stream path (fixed per file), which is a parameter here.
+  the stream path (fixed per file) and extra options such as ``keepalive`` and
+  ``params``; both are parameters here.
 * :func:`spawn` / :func:`cleanup`: the async task timeout wrapper and
   multi-task cancel/await helpers were identical apart from the per-file
   timeout (passed by the caller, default 15 s).
@@ -72,11 +73,12 @@ async def cleanup(*tasks: asyncio.Task[Any]) -> None:
             await task
 
 
-def sync_options(stub: ConnectStub, path: str | None = None) -> dict[str, Any]:
+def sync_options(stub: ConnectStub, path: str | None = None, **extra: Any) -> dict[str, Any]:
     """Keyword options for the sync file facade against *stub*.
 
     ``path`` maps to ``stream_path`` and is omitted when ``None`` (shortcuts
-    that take the path positionally).
+    that take the path positionally); ``extra`` can add ``keepalive_interval``,
+    ``params`` or other client options.
     """
     options: dict[str, Any] = {
         "access_token": stub.bearer_token,
@@ -85,6 +87,7 @@ def sync_options(stub: ConnectStub, path: str | None = None) -> dict[str, Any]:
     }
     if path is not None:
         options["stream_path"] = path
+    options.update(extra)
     return options
 
 

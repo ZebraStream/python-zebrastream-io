@@ -33,23 +33,25 @@ Key Concepts
   it can only be used with a `with` statement
 """
 
+import asyncio
 import atexit
 import inspect
 import io
 import logging
 import os
+import queue
 import tempfile
 import threading
 import weakref
-from collections.abc import Awaitable, Callable, Generator, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping
 from concurrent.futures import CancelledError as _FutureCancelledError
-from concurrent.futures import Future
-from contextlib import AbstractAsyncContextManager, contextmanager
+from concurrent.futures import Future, InvalidStateError
+from contextlib import AbstractAsyncContextManager, contextmanager, suppress
 from typing import IO, TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, overload
 
 import anyio
 
-from ._core import AsyncReader, AsyncWriter, Offer, open_reader, open_writer
+from ._core import Accept, AsyncReader, AsyncWriter, Offer, Reject, open_reader, open_writer
 from ._exceptions import (
     AuthenticationError,
     ConnectionTimeoutError,
@@ -69,7 +71,7 @@ from ._exceptions import (
 if TYPE_CHECKING:
     from typing_extensions import Buffer
 
-__all__ = ["Reader", "Writer", "open", "open_cached", "seekable_from_stream"]
+__all__ = ["Accept", "Reader", "Reject", "Writer", "open", "open_cached", "seekable_from_stream"]
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -371,17 +373,93 @@ _T = TypeVar("_T", AsyncReader, AsyncWriter)
 
 _OfferSink = Callable[[Offer | None], None]
 
-_UNSUPPORTED_SYNC_OPTIONS = ("decide", "params", "reply")
+_DecideItem = tuple[Offer, Future[Accept | Reject]]
 
 
-def _reject_params_phase(kwargs: dict[str, Any], what: str) -> None:
-    """Raise TypeError for options of the staged params phase (not available in sync)."""
-    for name in _UNSUPPORTED_SYNC_OPTIONS:
-        if name in kwargs:
-            raise TypeError(
-                f"{what}() does not support {name!r}: the params/decide phase is not available in the "
-                "synchronous API; use the async open_reader()/open_writer() instead"
-            )
+def _check_sync_decide(decide: object) -> None:
+    """Validate a sync ``decide`` callback before any network use."""
+    if decide is None:
+        return
+    if not callable(decide):
+        raise TypeError(f"decide must be callable or None, not {type(decide).__name__}")
+    if inspect.iscoroutinefunction(decide) or inspect.iscoroutinefunction(getattr(decide, "__call__", None)):
+        raise TypeError(
+            "decide must be a plain synchronous callable; an async decide is only available in the async API"
+        )
+
+
+class _DecideRaised(Exception):
+    """Portal-side stand-in for an exception raised by a sync ``decide``.
+
+    The caller's exception never crosses ``asyncio.wrap_future``: asyncio cannot
+    carry ``StopIteration`` (a loop-callback TypeError on 3.10/3.11, so the open
+    hangs) and turns ``concurrent.futures.CancelledError`` into a task
+    cancellation.  The original is re-raised unchanged on the caller thread.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+
+class _SyncDecideBridge:
+    """Bridge a synchronous ``decide`` to the caller thread.
+
+    The portal-side :meth:`bridge` is an async function called by
+    ``_open_staged`` with each :class:`Offer`; it enqueues ``(offer, Future)``
+    for the caller thread and awaits ``asyncio.wrap_future(future)``.  The
+    caller thread, blocked in :meth:`_AsyncInstanceManager._enter`, runs the
+    sync ``decide`` and resolves the future.  A ``None`` sentinel placed on
+    the queue by the enter future's done callback wakes the caller when the
+    attempt completes.
+    """
+
+    def __init__(self, decide: Callable[[Offer], Accept | Reject]) -> None:
+        self._decide = decide
+        self._queue: queue.Queue[_DecideItem | None] = queue.Queue()
+
+    async def bridge(self, offer: Offer) -> Accept | Reject:
+        """Portal side: hand ``offer`` to the caller thread and await the result."""
+        future: Future[Accept | Reject] = Future()
+        self._queue.put((offer, future))
+        return await asyncio.wrap_future(future)
+
+    def _finish(self, enter_future: Future[_T]) -> _T:
+        """Return the enter result, re-raising decide's own exception unchanged."""
+        error = enter_future.exception()
+        if isinstance(error, _DecideRaised):
+            raise error.error
+        return enter_future.result()
+
+    def wait(self, enter_future: Future[_T]) -> _T:
+        """Serve queued offers on the caller thread until ``enter_future`` finishes."""
+        enter_future.add_done_callback(lambda _future: self._queue.put(None))
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return self._finish(enter_future)
+            offer, future = item
+            if future.done() or enter_future.done():
+                continue
+            try:
+                decision: Any = self._decide(offer)
+            except Exception as exc:
+                # Keep the original on this thread; the portal only sees a
+                # stand-in (see _DecideRaised).  A BaseException is never put
+                # into the Future: it propagates here and _enter withdraws.
+                with suppress(InvalidStateError):
+                    future.set_exception(_DecideRaised(exc))
+                continue
+            if inspect.isawaitable(decision):
+                if inspect.iscoroutine(decision):
+                    decision.close()
+                with suppress(InvalidStateError):
+                    future.set_exception(
+                        TypeError("decide must return Accept or Reject synchronously, not an awaitable")
+                    )
+                continue
+            with suppress(InvalidStateError):
+                future.set_result(decision)
 
 
 class _SyncAbort(Exception):
@@ -414,6 +492,8 @@ class _AsyncInstanceManager(Generic[_T]):
     def __init__(
         self,
         opener: Callable[[_OfferSink], AbstractAsyncContextManager[_T]],
+        *,
+        decide_bridge: _SyncDecideBridge | None = None,
     ) -> None:
         """
         Initialize async instance manager.
@@ -421,6 +501,7 @@ class _AsyncInstanceManager(Generic[_T]):
         Args:
             opener: Called with an offer sink; returns the async context manager
                 that connects and opens the data phase
+            decide_bridge: Optional caller-thread bridge for a sync ``decide``
         """
         logger.debug("Initializing AsyncInstanceManager")
 
@@ -439,7 +520,7 @@ class _AsyncInstanceManager(Generic[_T]):
 
         try:
             # If this succeeds, object is guaranteed to be fully initialized
-            self.instance = self._enter(opener(self._set_offer))
+            self.instance = self._enter(opener(self._set_offer), decide_bridge)
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 # An explicit Ctrl-C is an application cancel: withdraw a pending
@@ -486,12 +567,15 @@ class _AsyncInstanceManager(Generic[_T]):
     def _enter(
         self,
         async_cm: AbstractAsyncContextManager[_T],
+        decide_bridge: _SyncDecideBridge | None = None,
     ) -> _T:
         """Enter ``async_cm`` in a portal task; cancel the task if interrupted."""
         enter_future: Future[_T] = Future()
         task_future = self.portal.start_task_soon(self._run, async_cm, enter_future)
         self._task_future = task_future
         try:
+            if decide_bridge is not None:
+                return decide_bridge.wait(enter_future)
             return enter_future.result()
         except BaseException as exc:
             try:
@@ -700,29 +784,44 @@ def seekable_from_stream(stream: _SupportsRead, chunk_size: int = 1024 * 1024) -
 def open(
     mode: Literal["rb"],
     encoding: str = "utf-8",
+    *,
+    params: Mapping[str, str] | None = None,
+    decide: Callable[[Offer], Accept | Reject] | None = None,
     **kwargs: Any,
 ) -> "Reader": ...
 @overload
 def open(
     mode: Literal["wb"],
     encoding: str = "utf-8",
+    *,
+    params: Mapping[str, str] | None = None,
+    decide: Callable[[Offer], Accept | Reject] | None = None,
     **kwargs: Any,
 ) -> "Writer": ...
 @overload
 def open(
     mode: Literal["r", "rt", "w", "wt"],
     encoding: str = "utf-8",
+    *,
+    params: Mapping[str, str] | None = None,
+    decide: Callable[[Offer], Accept | Reject] | None = None,
     **kwargs: Any,
 ) -> io.TextIOWrapper: ...
 @overload
 def open(
     mode: str,
     encoding: str = "utf-8",
+    *,
+    params: Mapping[str, str] | None = None,
+    decide: Callable[[Offer], Accept | Reject] | None = None,
     **kwargs: Any,
 ) -> IO[Any]: ...
 def open(
     mode: str,
     encoding: str = "utf-8",
+    *,
+    params: Mapping[str, str] | None = None,
+    decide: Callable[[Offer], Accept | Reject] | None = None,
     **kwargs: Any,
 ) -> Any:
     """
@@ -731,6 +830,13 @@ def open(
     Args:
         mode (str): Mode to open the stream. 'r'/'rt'/'rb' for reading, 'w'/'wt'/'wb' for writing.
         encoding (str): Text encoding. Only used for text modes. Default: 'utf-8'.
+        params (Mapping[str, str] | None): Optional parameter map sent with each Connect wait.
+        decide (Callable[[Offer], Accept | Reject] | None): Synchronous decision callback
+            run on the calling thread. Return ``Accept(...)`` to accept (optionally with a
+            ``reply`` map) or ``Reject(...)`` to reject (optionally with ``message``,
+            ``retry_after`` and a ``reply`` map) and wait for the next peer. A
+            coroutine function or an awaitable result raises ``TypeError``; an exception
+            rejects the offer with ``UNDECIDED_REJECT_MESSAGE`` and propagates unchanged.
         **kwargs (Any): Stream configuration passed to Reader or Writer. These may include:
 
             - stream_path (str, required): The ZebraStream path (e.g., '/my-stream')
@@ -783,11 +889,16 @@ def open(
         - Data may be buffered internally. Call flush() for immediate transmission.
         - All I/O operations block until complete.
         - For random access (pandas, PyArrow, ZIP), use `open_cached()`.
+        - Reader and Writer expose ``peer_params`` and ``peer_reply`` (copies of the
+          accepted peer's untrusted maps, readable after close).  For text modes the
+          binary object is the wrapper's ``buffer``, so use ``f.buffer.peer_params``
+          and ``f.buffer.peer_reply``.
 
     Raises:
         ValueError: If mode is not supported.
-        TypeError: If an option is unknown or one of the async-only
-            ``decide``/``params``/``reply`` options is passed.
+        TypeError: If ``decide`` is a coroutine function, returns an
+            awaitable or a value other than ``Accept``/``Reject``, or an
+            option is unknown.
         RuntimeError: If a stream method is called from the event-loop thread
             itself.
         PermissionError: If authentication or authorization fails (HTTP 401/403).
@@ -801,14 +912,13 @@ def open(
         OSError: For any other SDK failure.
     """
     logger.debug(f"Opening ZebraStream in mode '{mode}'")
-    _reject_params_phase(kwargs, "open")
 
     # Reader()/Writer() map SDK failures to OSError subclasses themselves
     # (with ``__cause__`` set), so no second mapping is needed here.
     if mode not in ("r", "rt", "rb", "w", "wt", "wb"):
         logger.error(f"Unsupported mode: {mode!r}")
         raise ValueError(f"Unsupported mode: {mode!r}. Supported: 'r', 'rt', 'rb', 'w', 'wt', 'wb'.")
-    stream: Reader | Writer = (Reader if mode[0] == "r" else Writer)(**kwargs)
+    stream: Reader | Writer = (Reader if mode[0] == "r" else Writer)(params=params, decide=decide, **kwargs)
     if mode.endswith("b"):
         return stream
     wrapper = io.TextIOWrapper(stream, encoding=encoding)
@@ -822,6 +932,8 @@ def open_cached(
     *,
     encoding: str = "utf-8",
     chunk_size: int = 1024 * 1024,
+    params: Mapping[str, str] | None = None,
+    decide: Callable[[Offer], Accept | Reject] | None = None,
     **kwargs: Any,
 ) -> Iterator[IO[Any]]:
     """
@@ -839,6 +951,9 @@ def open_cached(
         mode (str): 'rb' (default) for binary, 'r'/'rt' for text. Write modes are not supported.
         encoding (str): Text encoding. Only used for text modes. Default: 'utf-8'.
         chunk_size (int): Size of chunks used when buffering to disk (default: 1 MiB).
+        params (Mapping[str, str] | None): Optional parameter map sent with each Connect wait.
+        decide (Callable[[Offer], Accept | Reject] | None): Synchronous decision callback
+            run on the calling thread (see `open()`).
         **kwargs (Any): Stream configuration passed to Reader (see `open()`), e.g.
             stream_path, access_token, connect_timeout.
 
@@ -863,8 +978,7 @@ def open_cached(
     if mode not in ("rb", "r", "rt"):
         logger.error(f"Unsupported mode for open_cached: {mode!r}")
         raise ValueError(f"Unsupported mode for open_cached: {mode!r}. Supported: 'rb', 'r', 'rt'.")
-    _reject_params_phase(kwargs, "open_cached")
-    with Reader(**kwargs) as reader:
+    with Reader(params=params, decide=decide, **kwargs) as reader:
         with seekable_from_stream(reader, chunk_size) as tmp:
             if mode == "rb":
                 yield tmp
@@ -881,12 +995,23 @@ class _StreamBase(io.BufferedIOBase):
 
     # Instance-level type annotations
     _async_manager: _AsyncInstanceManager[Any] | None
+    _peer_params: dict[str, str]
+    _peer_reply: dict[str, str]
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        params: Mapping[str, str] | None = None,
+        decide: Callable[[Offer], Accept | Reject] | None = None,
+        **kwargs: Any,
+    ) -> None:
         """
         Initialize a synchronous reader or writer for ZebraStream.
 
         Args:
+            params: Optional parameter map sent with each Connect wait.
+            decide: Synchronous decision callback run on the calling thread
+                (``Offer -> Accept | Reject``).  Must not be a coroutine function.
             **kwargs: Options passed to the underlying async stream. These may include:
 
                 - ``stream_path`` (str, required): The ZebraStream path (e.g. ``"/my-stream"``).
@@ -907,15 +1032,26 @@ class _StreamBase(io.BufferedIOBase):
                   disabled). Set to 0 for instant flush on every write, 1+ for timer-based flushing.
                 - ``encryption_mode`` (str): Writer only; ``"age-rt"`` or ``"age"``.
         """
-        _reject_params_phase(kwargs, type(self).__name__)
+        _check_sync_decide(decide)
         super().__init__()
         kwargs = self._prepare_kwargs(kwargs)
+        bridge = None if decide is None else _SyncDecideBridge(decide)
         try:
             self._async_manager = _AsyncInstanceManager(
-                lambda sink: self._open_async(**kwargs, _offer_sink=sink),
+                lambda sink: self._open_async(
+                    **kwargs,
+                    params=params,
+                    decide=None if bridge is None else bridge.bridge,
+                    _offer_sink=sink,
+                ),
+                decide_bridge=bridge,
             )
         except _MAPPED_ERRORS as e:
             raise _to_oserror("open failed", e) from e
+        instance = self._async_manager.instance
+        assert instance is not None
+        self._peer_params = dict(instance.peer_params)
+        self._peer_reply = dict(instance.peer_reply)
 
     def _prepare_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         return kwargs
@@ -1041,6 +1177,16 @@ class _StreamBase(io.BufferedIOBase):
             return f"<zebrastream-closed-{self._KIND}>"
         return cast(str, self._async_manager.instance.stream_path)
 
+    @property
+    def peer_params(self) -> dict[str, str]:
+        """The accepted peer's raw, untrusted wait ``params`` (a snapshot)."""
+        return dict(self._peer_params)
+
+    @property
+    def peer_reply(self) -> dict[str, str]:
+        """The accepted peer's raw, untrusted accept ``reply`` (a snapshot)."""
+        return dict(self._peer_reply)
+
 
 class Writer(_StreamBase):
     """
@@ -1069,6 +1215,11 @@ class Writer(_StreamBase):
             for log_line in logs:
                 writer.write(log_line.encode())  # Auto-flushed within 5 seconds
             writer.close()
+
+    The accepted peer's untrusted maps are available as :attr:`peer_params` and
+    :attr:`peer_reply` (snapshots readable after close).  In text mode
+    (``open("w")``) the binary writer is the wrapper's ``buffer``, so use
+    ``f.buffer.peer_params`` and ``f.buffer.peer_reply``.
     """
 
     _MODE = "wb"
@@ -1141,7 +1292,13 @@ class Writer(_StreamBase):
 
 
 class Reader(_StreamBase):
-    """Synchronous reader for ZebraStream data streams."""
+    """Synchronous reader for ZebraStream data streams.
+
+    The accepted peer's untrusted maps are available as :attr:`peer_params` and
+    :attr:`peer_reply` (snapshots readable after close).  In text mode
+    (``open("r")``) the binary reader is the wrapper's ``buffer``, so use
+    ``f.buffer.peer_params`` and ``f.buffer.peer_reply``.
+    """
 
     _MODE = "rb"
     _KIND = "reader"

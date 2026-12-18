@@ -185,11 +185,15 @@ class TestStreamBase:
         assert issubclass(cls, zfile._StreamBase)
         obj = cls.__new__(cls)
         object.__setattr__(obj, "_async_manager", None)
+        object.__setattr__(obj, "_peer_params", {"a": "1"})
+        object.__setattr__(obj, "_peer_reply", {"b": "2"})
 
         assert isinstance(obj, io.BufferedIOBase)
         assert obj.mode == mode
         assert obj.closed is True
         assert obj.name == f"<zebrastream-closed-{kind}>"
+        assert obj.peer_params == {"a": "1"}
+        assert obj.peer_reply == {"b": "2"}
 
 
 # ---------------------------------------------------------------------------

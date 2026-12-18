@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OfferLostError`, `OfferDecidedError`, `PeerDeclinedTransferError` and
   `PeerNotArrivedError`. `PeerRejectedError` now carries the peer's message,
   params, reply and retry hint.
+- Synchronous `params` and `decide` for `open()`, `open_cached()`, `Reader` and
+  `Writer`. `decide` is a plain callable (`Offer -> Accept | Reject`) that runs
+  on the calling thread and must return within `offer.remaining()`. Streams
+  expose `peer_params` / `peer_reply`.
+- `Reject.reply`: an optional reply map sent along with a rejection.
+- CLI options `--param KEY=VALUE`, `--accept-param KEY=REGEX`,
+  `--reply KEY=TEMPLATE` and `--reject-unknown-params` for `read` and `write`,
+  also available as config tables and `ZEBRASTREAM_*` variables. Peers whose
+  parameters are not accepted are rejected and the CLI keeps waiting within
+  `connect_timeout`.
 
 ### Changed
 
@@ -33,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subclass (for example `PermissionError` or `TimeoutError`), with the SDK
   exception in `__cause__`.
 - The `age-rt` dependency is now `^0.3.0`.
+- **Breaking (CLI):** command arguments are parsed as templates. A `${name}`
+  placeholder must be declared with `--accept-param`; write a shell `${VAR}` as
+  `$${VAR}`. Earlier releases ran commands verbatim.
 
 ### Fixed
 

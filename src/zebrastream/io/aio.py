@@ -13,7 +13,8 @@ type annotations in application code.  It only re-exports: every name is
 identical (``is``) to the object in ``zebrastream.io._core`` at import time.
 Monkeypatching ``_core`` therefore only affects values read at call time (for
 example ``REJECT_REWAIT_DELAY``), not the re-exported callables such as
-``_core.open_reader``.  The Connect exceptions (``OfferLostError``,
+``_core.open_reader``; ``zebrastream.io.file`` keeps exporting
+``Accept``/``Reject``.  The Connect exceptions (``OfferLostError``,
 ``OfferDecidedError``, ``WithdrawnError``, ``PeerRejectedError`` and
 ``PeerDeclinedTransferError``) are importable from ``zebrastream.io``.
 """

@@ -10,6 +10,7 @@ import logging
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import IO, Annotated, Any, NoReturn, Protocol
@@ -19,6 +20,11 @@ import typer
 # Import SDK components
 import zebrastream.io.file as zsfile
 from zebrastream.io._core import (
+    Accept,
+    Offer,
+    Reject,
+    _build_wait_body,
+    _check_param_key,
     _sanitize_peer_text,
     _TokenScrubbingFilter,
 )
@@ -35,6 +41,7 @@ from zebrastream.io._exceptions import (
     UploadError,
     ZebraStreamError,
 )
+from zebrastream.io._policy import ParamPolicy
 
 # Exit codes
 EXIT_SUCCESS = 0
@@ -143,6 +150,61 @@ EncryptionModeOption = Annotated[
     typer.Option(
         "--encryption-mode",
         help="Encryption mode when using --passphrase: 'age-rt' (default, variable chunks) or 'age' (standard, fixed 64 KiB blocks)",
+    ),
+]
+
+ParamOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--param",
+        metavar="KEY=VALUE",
+        help=(
+            "Send KEY=VALUE with each Connect wait (repeatable; split at the first '='). "
+            "Merged per key with the 'params' config table and ZEBRASTREAM_PARAMS__KEY; the CLI wins."
+        ),
+    ),
+]
+
+AcceptParamOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--accept-param",
+        metavar="KEY=REGEX",
+        help=(
+            "Accept a peer only when its param KEY matches REGEX in full (repeatable, ASCII). "
+            "Enables '${key}' substitution in --reply and command arguments (any position, including argv[0]). "
+            "For positional argument values, start REGEX with a letter, digit or '/'. "
+            "Merged per key with the 'accept_params' config table and ZEBRASTREAM_ACCEPT_PARAMS__KEY; "
+            "the CLI wins. "
+            "Warning: sh -c-style commands (and ssh/su/python -c, xargs, awk) re-parse their input "
+            "and rely on the regex alone; bound repetition and avoid nested quantifiers."
+        ),
+    ),
+]
+
+ReplyOption = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--reply",
+        metavar="KEY=TEMPLATE",
+        help=(
+            "Send KEY=TEMPLATE in the accept reply (repeatable; split at the first '='). "
+            "TEMPLATE may use '${key}' for keys declared with --accept-param; write '$${' for a literal '${'. "
+            "Merged per key with the 'reply' config table and ZEBRASTREAM_REPLY__KEY; the CLI wins."
+        ),
+    ),
+]
+
+RejectUnknownParamsOption = Annotated[
+    bool,
+    typer.Option(
+        "--reject-unknown-params",
+        help=(
+            "Reject a peer that sends any parameter key not declared with --accept-param "
+            "(keys with the reserved 'zs.' prefix are ignored; with no --accept-param every "
+            "non-'zs.' key is rejected). Peer values are never echoed. Can also be set with "
+            "'reject_unknown_params: true' in the config file or ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=true."
+        ),
     ),
 ]
 
@@ -330,8 +392,10 @@ def describe_error(exc: Exception) -> str:
     """
     exc = _sdk_exception(exc)
     if isinstance(exc, PeerDeclinedTransferError):
+        _log_peer_map("reply", getattr(exc, "peer_reply", None))
         return "The peer declined the data transfer; nothing was transferred."
     if isinstance(exc, PeerRejectedError):
+        _log_peer_map("reply", getattr(exc, "peer_reply", None))
         message = "The peer rejected the connection."
         if exc.peer_message:
             message += f" Peer message: {_sanitize_peer_text(exc.peer_message)}"
@@ -339,6 +403,19 @@ def describe_error(exc: Exception) -> str:
             message += f". Retry after {exc.retry_after:g} s."
         return message
     return str(exc)
+
+
+# At most this many entries of each accepted peer map are logged at INFO.
+_MAX_PEER_LOG_ENTRIES = 32
+
+
+@dataclass
+class _ParamSetup:
+    """Resolved Connect params/reply policy for one CLI invocation."""
+
+    params: dict[str, str]
+    policy: ParamPolicy | None
+    use_decide: bool
 
 
 class _SubprocessFailed(RuntimeError):
@@ -349,9 +426,226 @@ class _SubprocessFailed(RuntimeError):
         self.exit_code = exit_code
 
 
+_KV_OPTION_FORMS = {
+    "--param": "KEY=VALUE",
+    "--accept-param": "KEY=REGEX",
+    "--reply": "KEY=TEMPLATE",
+}
+
+_CONFIG_TABLE_OPTIONS = {
+    "params": "--param",
+    "accept_params": "--accept-param",
+    "reply": "--reply",
+}
+
+
+def _parse_kv_cli_option(values: list[str] | None, option: str) -> dict[str, str]:
+    """Parse repeatable KEY=VALUE CLI options, splitting at the first '='.
+
+    A missing '=', an invalid/reserved key or a duplicate key is a usage error
+    (exit 2) before any network use.
+    """
+    parsed: dict[str, str] = {}
+    form = _KV_OPTION_FORMS[option]
+    for item in values or []:
+        if "=" not in item:
+            logger.error(f"{option} expects {form}, got {item!r}")
+            sys.exit(EXIT_USAGE_ERROR)
+        key, value = item.split("=", 1)
+        try:
+            _check_param_key(key, option)
+        except ValueError as exc:
+            logger.error(str(exc))
+            sys.exit(EXIT_USAGE_ERROR)
+        if key in parsed:
+            logger.error(f"Duplicate {option} key {key!r}")
+            sys.exit(EXIT_USAGE_ERROR)
+        parsed[key] = value
+    return parsed
+
+
+def _config_param_table(config: dict[str, Any], table_name: str) -> dict[str, str]:
+    """Read one str->str config/env table, exiting with a usage error otherwise."""
+    raw = config.get(table_name)
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        logger.error(f"Config '{table_name}' must be a mapping of strings")
+        sys.exit(EXIT_USAGE_ERROR)
+    table: dict[str, str] = {}
+    option = _CONFIG_TABLE_OPTIONS[table_name]
+    for key, value in raw.items():
+        if not isinstance(key, str):
+            logger.error(f"Config '{table_name}' key {key!r} must be a string")
+            sys.exit(EXIT_USAGE_ERROR)
+        if not isinstance(value, str):
+            logger.error(
+                f"Config '{table_name}.{key}' must be a string, got {type(value).__name__} ({value!r}); "
+                f'quote it in the config file (for example "0123"). Environment values are YAML-converted '
+                f"and quotes stay part of the value, so pass this one with {option} instead."
+            )
+            sys.exit(EXIT_USAGE_ERROR)
+        table[key] = value
+    return table
+
+
+def _resolve_bool_option(cli_value: bool, config: dict[str, Any], key: str) -> bool:
+    """Resolve a boolean option as CLI > environment > config file.
+
+    The config dictionary already has environment variables merged over file
+    values by :func:`load_config`.  Accepted values are booleans and the ints
+    ``0`` and ``1`` (YAML/confuse converts ``1``/``0`` to ints); a CLI flag can
+    only switch the option on.  Any other value is a usage error (exit 2)
+    before any network use.
+    """
+    if cli_value:
+        return True
+    value = config.get(key)
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    logger.error(f"Config '{key}' must be a boolean (true/false, yes/no, on/off, 1/0), got {value!r}")
+    sys.exit(EXIT_USAGE_ERROR)
+
+
+def resolve_param_options(
+    cli_params: list[str] | None,
+    cli_accept_params: list[str] | None,
+    cli_reply: list[str] | None,
+    config: dict[str, Any],
+    command: list[str],
+    *,
+    reject_unknown_params: bool = False,
+) -> _ParamSetup | None:
+    """Resolve and validate params/accept_params/reply before any network use.
+
+    Precedence is per key: CLI > environment (already merged into config by
+    confuse's ``set_env``) > config file.  All validation failures exit with
+    ``EXIT_USAGE_ERROR`` (2) before ``zsfile.open`` is called.  Command
+    templates are validated in every mode: an undeclared or malformed
+    placeholder is an error even when no accept rule is declared.
+    """
+    cli_params_map = _parse_kv_cli_option(cli_params, "--param")
+    cli_accept_map = _parse_kv_cli_option(cli_accept_params, "--accept-param")
+    cli_reply_map = _parse_kv_cli_option(cli_reply, "--reply")
+
+    config_params = _config_param_table(config, "params")
+    config_accept = _config_param_table(config, "accept_params")
+    config_reply = _config_param_table(config, "reply")
+
+    params = {**config_params, **cli_params_map}
+    accept = {**config_accept, **cli_accept_map}
+    reply = {**config_reply, **cli_reply_map}
+
+    # Validate the outbound wait body (keys, encodability and the 4096-byte
+    # server cap) before any network call, matching the Connector's startup.
+    if params:
+        try:
+            _build_wait_body(params)
+        except ValueError as exc:
+            logger.error(f"Invalid params: {exc}")
+            sys.exit(EXIT_USAGE_ERROR)
+
+    needs_policy = bool(accept or reply or reject_unknown_params)
+    policy: ParamPolicy | None = None
+    if needs_policy or command:
+        try:
+            policy = ParamPolicy(
+                accept=accept or None,
+                reply=reply or None,
+                command=command or None,
+                strict=reject_unknown_params,
+            )
+        except ValueError as exc:
+            logger.error(f"Invalid parameter policy: {exc}")
+            sys.exit(EXIT_USAGE_ERROR)
+
+    if not params and not needs_policy and not command:
+        return None
+
+    return _ParamSetup(
+        params=params,
+        policy=policy,
+        use_decide=needs_policy,
+    )
+
+
+def _log_peer_map(label: str, mapping: object) -> None:
+    """Log one accepted peer map at INFO, sanitized and capped at 32 entries."""
+    if not isinstance(mapping, Mapping):
+        return
+    entries = list(mapping.items())
+    for key, value in entries[:_MAX_PEER_LOG_ENTRIES]:
+        safe_key = _sanitize_peer_text(str(key))
+        safe_value = _sanitize_peer_text(str(value))
+        logger.info(f"peer {label} {safe_key}={safe_value}")
+    if len(entries) > _MAX_PEER_LOG_ENTRIES:
+        logger.info(f"peer {label}: {len(entries)} entries total, {len(entries) - _MAX_PEER_LOG_ENTRIES} not shown")
+
+
+def _log_peer_maps(stream: Any) -> None:
+    """Log the accepted peer's params and reply maps at INFO."""
+    _log_peer_map("param", getattr(stream, "peer_params", None))
+    _log_peer_map("reply", getattr(stream, "peer_reply", None))
+
+
+def _logged_decide(policy: ParamPolicy) -> Callable[[Offer], Accept | Reject]:
+    """Wrap ``policy.decide`` so each rejected peer logs its fixed reason.
+
+    The reason names only operator-declared keys and fixed text, never a peer
+    value.
+    """
+
+    def decide(offer: Offer) -> Accept | Reject:
+        decision = policy.decide(offer)
+        if isinstance(decision, Reject):
+            logger.warning(f"Rejected a peer offer: {policy.last_rejection}")
+        return decision
+
+    return decide
+
+
+def _render_command(setup: _ParamSetup | None, command: list[str]) -> list[str]:
+    """Render the command template from the decision-time validated map."""
+    if setup is None or setup.policy is None or not command:
+        return command
+    try:
+        return setup.policy.render_command()
+    except (RuntimeError, ValueError) as exc:
+        logger.error(f"Failed to render command: {exc}")
+        sys.exit(EXIT_USAGE_ERROR)
+
+
+def _describe_error_for_policy(exc: Exception, policy: ParamPolicy | None) -> str:
+    """Format an error; on a connect timeout mention how many peers were rejected."""
+    message = describe_error(exc)
+    if policy is not None and policy.rejected and isinstance(_sdk_exception(exc), ConnectionTimeoutError):
+        message += f" Policy rejected {policy.rejected} peer offer(s)."
+    return message
+
+
+def _open_kwargs(
+    kwargs: dict[str, Any],
+    param_setup: _ParamSetup | None,
+) -> dict[str, Any]:
+    """Build the ``zsfile.open`` keyword arguments for one stream open."""
+    open_kwargs = dict(kwargs)
+    if param_setup is not None:
+        if param_setup.params:
+            open_kwargs["params"] = param_setup.params
+        policy = param_setup.policy
+        if policy is not None and param_setup.use_decide:
+            open_kwargs["decide"] = _logged_decide(policy)
+    return open_kwargs
+
+
 def _handle_stream_error(
     exc: Exception | KeyboardInterrupt,
     label: str,
+    policy: ParamPolicy | None,
 ) -> NoReturn:
     """Log one stream error and exit with its CLI exit code."""
     if isinstance(exc, _SubprocessFailed):
@@ -364,7 +658,7 @@ def _handle_stream_error(
         logger.error(f"{label} failed: {exc}")
         sys.exit(EXIT_GENERIC_ERROR)
     exit_code = map_exception_to_exit_code(exc)
-    logger.error(f"{label} failed: {describe_error(exc)}")
+    logger.error(f"{label} failed: {_describe_error_for_policy(exc, policy)}")
     sys.exit(exit_code)
 
 
@@ -559,29 +853,51 @@ def resolve_command(
         return []
 
 
+@dataclass(frozen=True)
+class _StreamOptions:
+    """Raw CLI options shared by the write and read commands."""
+
+    params: list[str] | None
+    accept_params: list[str] | None
+    reply: list[str] | None
+    reject_unknown_params: bool
+    unbuffered: bool
+
+
 def _prepare_stream(
     mode: StreamMode,
     global_opts: GlobalOptions,
     args: StreamArgs,
     cli_command: list[str] | None,
-    unbuffered: bool,
-) -> tuple[list[str], dict[str, Any], bool]:
-    """Load config and resolve every stream option before any network use."""
+    options: _StreamOptions,
+) -> tuple[_ParamSetup | None, ParamPolicy | None, list[str], dict[str, Any], bool]:
+    """Load config and resolve/validate every stream option before any network use."""
     if mode is StreamMode.WRITE:
         noun, verb, unbuffered_key = "producer", "writing", "unbuffered_input"
     else:
         noun, verb, unbuffered_key = "consumer", "reading", "unbuffered_output"
 
     config = load_config(global_opts.config_name, global_opts.config_file)
-    unbuffered = unbuffered or bool(config.get(unbuffered_key))
+    reject_unknown_params = _resolve_bool_option(options.reject_unknown_params, config, "reject_unknown_params")
+    unbuffered = options.unbuffered or bool(config.get(unbuffered_key))
 
     resolved_stream_path, kwargs, config_command = prepare_stream_kwargs(args, global_opts, mode, config)
     final_command = resolve_command(cli_command or [], config_command, noun)
+    param_setup = resolve_param_options(
+        options.params,
+        options.accept_params,
+        options.reply,
+        config,
+        final_command,
+        reject_unknown_params=reject_unknown_params,
+    )
+    policy = param_setup.policy if param_setup is not None else None
+    open_kwargs = _open_kwargs(kwargs, param_setup)
 
     logger.debug(f"Stream path: {resolved_stream_path}")
     logger.info(f"Opening stream for {verb}: {resolved_stream_path}")
 
-    return final_command, kwargs, unbuffered
+    return param_setup, policy, final_command, open_kwargs, unbuffered
 
 
 def stream_stdin_to_writer(writer: _BinaryWriter, unbuffered_input: bool = False) -> None:
@@ -680,6 +996,10 @@ def write(
     ] = None,
     auto_flush_delay: AutoFlushDelayOption = None,
     encryption_mode: EncryptionModeOption = None,
+    params: ParamOption = None,
+    accept_params: AcceptParamOption = None,
+    reply: ReplyOption = None,
+    reject_unknown_params: RejectUnknownParamsOption = False,
     unbuffered_input: Annotated[
         bool,
         typer.Option(
@@ -704,10 +1024,12 @@ def write(
         zebrastream write -s /my-stream --auto-flush-delay 5 -- tail -f app.log
         zebrastream write -- sh -c "cat file.txt | gzip"  # stream_path from config
         zebrastream --config-name myconfig write  # if config has stream_path
+        zebrastream write -s /my-stream --accept-param 'table=^[a-z_]+$' \\
+            --reply status=ok -- cat -- '${table}.csv'
     """
     global_opts: GlobalOptions = ctx.obj
 
-    final_command, open_kwargs, unbuffered_input = _prepare_stream(
+    param_setup, policy, final_command, open_kwargs, unbuffered_input = _prepare_stream(
         StreamMode.WRITE,
         global_opts,
         StreamArgs(
@@ -722,17 +1044,25 @@ def write(
             encryption_mode=encryption_mode,
         ),
         producer_cmd,
-        unbuffered_input,
+        _StreamOptions(
+            params=params,
+            accept_params=accept_params,
+            reply=reply,
+            reject_unknown_params=reject_unknown_params,
+            unbuffered=unbuffered_input,
+        ),
     )
 
     try:
         # Open stream for writing (binary mode)
         with zsfile.open(mode="wb", **open_kwargs) as writer:
             logger.info("Stream connected successfully")
+            _log_peer_maps(writer)
 
-            if final_command:
+            stream_command = _render_command(param_setup, final_command)
+            if stream_command:
                 # Stream from subprocess
-                stream_subprocess_to_writer(writer, final_command)
+                stream_subprocess_to_writer(writer, stream_command)
             else:
                 # Stream from stdin
                 stream_stdin_to_writer(writer, unbuffered_input)
@@ -741,7 +1071,7 @@ def write(
             logger.info("Data transfer completed successfully")
 
     except (Exception, KeyboardInterrupt) as e:
-        _handle_stream_error(e, "Write")
+        _handle_stream_error(e, "Write", policy)
 
 
 def stream_reader_to_subprocess(reader: _BinaryReader, command: list[str]) -> int:
@@ -811,6 +1141,10 @@ def read(
     keepalive_interval: KeepaliveIntervalOption = None,
     access_token: AccessTokenOption = None,
     passphrase: PassphraseOption = None,
+    params: ParamOption = None,
+    accept_params: AcceptParamOption = None,
+    reply: ReplyOption = None,
+    reject_unknown_params: RejectUnknownParamsOption = False,
     unbuffered_output: Annotated[
         bool,
         typer.Option(
@@ -834,10 +1168,12 @@ def read(
         zebrastream read --stream-path /my-stream --unbuffered-output | grep ERROR
         zebrastream read --stream-path /my-stream -- tar -xz
         zebrastream --config-name myconfig read -- python process.py
+        zebrastream read -s /my-stream --accept-param 'table=^[a-z_]+$' --reply status=ok \\
+            -- cat -- '${table}.csv'
     """
     global_opts: GlobalOptions = ctx.obj
 
-    final_command, open_kwargs, unbuffered_output = _prepare_stream(
+    param_setup, policy, final_command, open_kwargs, unbuffered_output = _prepare_stream(
         StreamMode.READ,
         global_opts,
         StreamArgs(
@@ -849,17 +1185,25 @@ def read(
             passphrase=passphrase,
         ),
         consumer_cmd,
-        unbuffered_output,
+        _StreamOptions(
+            params=params,
+            accept_params=accept_params,
+            reply=reply,
+            reject_unknown_params=reject_unknown_params,
+            unbuffered=unbuffered_output,
+        ),
     )
 
     try:
         # Open stream for reading (binary mode)
         with zsfile.open(mode="rb", **open_kwargs) as reader:
             logger.info("Stream connected successfully")
+            _log_peer_maps(reader)
 
-            if final_command:
+            stream_command = _render_command(param_setup, final_command)
+            if stream_command:
                 # Pipe stream data into subprocess stdin
-                stream_reader_to_subprocess(reader, final_command)
+                stream_reader_to_subprocess(reader, stream_command)
             else:
                 # Configure stdout for unbuffered output if requested (real-time streaming)
                 # Create the appropriate binary stream object once
@@ -884,7 +1228,7 @@ def read(
             logger.info("Data transfer completed successfully")
 
     except (Exception, KeyboardInterrupt) as e:
-        _handle_stream_error(e, "Read")
+        _handle_stream_error(e, "Read", policy)
 
 
 def main() -> None:

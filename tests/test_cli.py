@@ -1422,6 +1422,8 @@ def test_write_and_read_emit_the_same_setup_log_lines(
     """Both commands log the same setup lines, only direction words differ."""
     config_file = _write_mode_config(tmp_path / f"{mode}.yaml", mode)
     stream = MagicMock()
+    stream.peer_params = {"p": "1"}
+    stream.peer_reply = {"r": "2"}
     if mode == "read":
         stream.read.side_effect = [b""]
 
@@ -1441,14 +1443,73 @@ def test_write_and_read_emit_the_same_setup_log_lines(
         "[DEBUG] Stream path: /test-stream",
         f"[INFO] Opening stream for {verb}: /test-stream",
         "[INFO] Stream connected successfully",
+        "[INFO] peer param p=1",
+        "[INFO] peer reply r=2",
         "[INFO] Data transfer completed successfully",
     ]
+
+
+@pytest.mark.parametrize("mode", ["write", "read"])
+def test_config_boolean_error_precedes_param_validation(
+    mode: str, capsys: pytest.CaptureFixture[str], tmp_path: Any
+) -> None:
+    config_file = _write_mode_config(tmp_path / f"{mode}.yaml", mode, "reject_unknown_params: maybe\n")
+    code = _invoke_cli(["--config-file", config_file, mode, "--param", "table"])
+    captured = capsys.readouterr()
+
+    assert code == cli.EXIT_USAGE_ERROR
+    assert "must be a boolean" in captured.err
+    assert "KEY=VALUE" not in captured.err
+
+
+@pytest.mark.parametrize("mode", ["write", "read"])
+def test_auth_error_precedes_param_validation(
+    mode: str, capsys: pytest.CaptureFixture[str], tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ZEBRASTREAM_ACCESS_TOKEN", raising=False)
+    path = tmp_path / f"{mode}.yaml"
+    path.write_text(f"mode: {mode}\nstream_path: /test-stream\n")
+    code = _invoke_cli(["--config-file", str(path), mode, "--param", "table"])
+    captured = capsys.readouterr()
+
+    assert code == cli.EXIT_AUTH_ERROR
+    assert "No access token" in captured.err
+    assert "KEY=VALUE" not in captured.err
+
+
+@pytest.mark.parametrize(("mode", "config_mode"), [("write", "read"), ("read", "write")])
+def test_config_mode_error_precedes_param_validation(
+    mode: str, config_mode: str, capsys: pytest.CaptureFixture[str], tmp_path: Any
+) -> None:
+    config_file = _write_mode_config(tmp_path / f"{mode}.yaml", config_mode)
+    code = _invoke_cli(["--config-file", config_file, mode, "--accept-param", "table"])
+    captured = capsys.readouterr()
+
+    assert code == cli.EXIT_USAGE_ERROR
+    assert "conflicts with config mode" in captured.err
+    assert "KEY=REGEX" not in captured.err
+
+
+@pytest.mark.parametrize("mode", ["write", "read"])
+def test_param_validation_exits_before_stream_open(
+    mode: str, capsys: pytest.CaptureFixture[str], tmp_path: Any
+) -> None:
+    config_file = _write_mode_config(tmp_path / f"{mode}.yaml", mode)
+    with patch("zebrastream.io.cli.zsfile.open") as mock_open:
+        code = _invoke_cli(["--config-file", config_file, mode, "--accept-param", "Bad=x"])
+    captured = capsys.readouterr()
+
+    assert code == cli.EXIT_USAGE_ERROR
+    assert "--accept-param key 'Bad' is invalid" in captured.err
+    mock_open.assert_not_called()
 
 
 def test_unbuffered_config_fallback_is_mode_specific(tmp_path: Any) -> None:
     """write reads unbuffered_input and read unbuffered_output, never each other's key."""
     write_config = _write_mode_config(tmp_path / "write.yaml", "write", "unbuffered_output: true\n")
     write_stream = MagicMock()
+    write_stream.peer_params = {}
+    write_stream.peer_reply = {}
     with (
         patch("zebrastream.io.cli.zsfile.open") as mock_open,
         patch("zebrastream.io.cli.stream_stdin_to_writer") as pump,
@@ -1459,6 +1520,8 @@ def test_unbuffered_config_fallback_is_mode_specific(tmp_path: Any) -> None:
 
     read_config = _write_mode_config(tmp_path / "read.yaml", "read", "unbuffered_input: true\n")
     read_stream = MagicMock()
+    read_stream.peer_params = {}
+    read_stream.peer_reply = {}
     read_stream.read.side_effect = [b"x", b""]
     mock_stdout = MagicMock()
     real_open = open
@@ -1486,7 +1549,7 @@ def test_unbuffered_config_fallback_is_mode_specific(tmp_path: Any) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _run_stream_error_handler(exc, label):
+def _run_stream_error_handler(exc, label, policy):
     import logging
     from io import StringIO
 
@@ -1500,11 +1563,38 @@ def _run_stream_error_handler(exc, label):
     cli.logger.setLevel(logging.DEBUG)
     try:
         with pytest.raises(SystemExit) as exc_info:
-            cli._handle_stream_error(exc, label)
+            cli._handle_stream_error(exc, label, policy)
     finally:
         cli.logger.removeHandler(handler)
         cli.logger.setLevel(previous_level)
     return exc_info.value.code, stream.getvalue()
+
+
+def test_open_kwargs_adds_params_and_decide():
+    """_open_kwargs adds only the requested param arguments and copies kwargs."""
+    from zebrastream.io import cli
+
+    base = {"stream_path": "/s", "access_token": "tok"}
+    policy = cli.ParamPolicy(accept={"v": r"[a-z]+"})
+
+    plain = cli._open_kwargs(base, None)
+    assert plain == base
+    assert plain is not base
+
+    params_only = cli._open_kwargs(base, cli._ParamSetup(params={"v": "x"}, policy=None, use_decide=False))
+    assert params_only == {**base, "params": {"v": "x"}}
+
+    no_decide = cli._open_kwargs(base, cli._ParamSetup(params={}, policy=policy, use_decide=False))
+    assert no_decide == base
+
+    decided = cli._open_kwargs(base, cli._ParamSetup(params={}, policy=policy, use_decide=True))
+    assert decided.keys() == {*base, "decide"}
+    assert callable(decided["decide"])
+    assert "params" not in decided
+
+    combined = cli._open_kwargs(base, cli._ParamSetup(params={"v": "x"}, policy=policy, use_decide=True))
+    assert combined["params"] == {"v": "x"}
+    assert callable(combined["decide"])
 
 
 def test_subprocess_failed_carries_exit_code_and_message():
@@ -1553,7 +1643,7 @@ def test_consumer_nonzero_exit_raises_subprocess_failed():
 def test_handle_stream_error_runtime_error_exits_generic():
     from zebrastream.io import cli
 
-    code, output = _run_stream_error_handler(RuntimeError("boom"), "Write")
+    code, output = _run_stream_error_handler(RuntimeError("boom"), "Write", None)
     assert code == cli.EXIT_GENERIC_ERROR
     assert "[ERROR] Write failed: boom" in output
 
@@ -1568,7 +1658,7 @@ def test_handle_stream_error_runtime_error_exits_generic():
 def test_handle_stream_error_subprocess_failure_uses_exit_code(message, exit_code, label):
     from zebrastream.io import cli
 
-    code, output = _run_stream_error_handler(cli._SubprocessFailed(message, exit_code), label)
+    code, output = _run_stream_error_handler(cli._SubprocessFailed(message, exit_code), label, None)
     assert code == exit_code
     assert output.strip() == f"[ERROR] {message}"
 
@@ -1576,18 +1666,21 @@ def test_handle_stream_error_subprocess_failure_uses_exit_code(message, exit_cod
 def test_handle_stream_error_keyboard_interrupt_exits_generic():
     from zebrastream.io import cli
 
-    code, output = _run_stream_error_handler(KeyboardInterrupt(), "Read")
+    code, output = _run_stream_error_handler(KeyboardInterrupt(), "Read", None)
     assert code == cli.EXIT_GENERIC_ERROR
     assert "[INFO] Interrupted by user" in output
 
 
-def test_handle_stream_error_sdk_exception_uses_mapped_code():
+def test_handle_stream_error_sdk_exception_uses_mapped_code_and_policy_description():
     from zebrastream.io import cli
     from zebrastream.io._exceptions import ConnectionTimeoutError
 
-    code, output = _run_stream_error_handler(ConnectionTimeoutError(timeout_seconds=10), "Read")
+    policy = cli.ParamPolicy(accept={"v": r"[a-z]+"})
+    policy.rejected = 2
+    code, output = _run_stream_error_handler(ConnectionTimeoutError(timeout_seconds=10), "Read", policy)
     assert code == cli.EXIT_CONNECT_TIMEOUT
     assert "[ERROR] Read failed:" in output
+    assert "Policy rejected 2 peer offer(s)." in output
 
 
 # ---------------------------------------------------------------------------
@@ -1674,6 +1767,31 @@ def test_describe_error_and_mapping_unwrap_a_facade_oserror() -> None:
     rendered = cli.describe_error(facade)
     assert rendered.startswith("The peer rejected the connection.")
     assert "Retry after 3 s." in rendered
+
+
+def test_describe_error_logs_peer_reply_maps_at_info_sanitized() -> None:
+    """Peer reply maps on rejection/veto are logged at INFO, sanitized."""
+    import logging
+    from io import StringIO
+
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(cli.StderrFormatter())
+    previous_level = cli.logger.level
+    cli.logger.addHandler(handler)
+    cli.logger.setLevel(logging.INFO)
+    try:
+        cli.describe_error(PeerRejectedError(peer_message="no", peer_reply={"queue": HOSTILE}))
+        cli.describe_error(PeerDeclinedTransferError(session_id="veto", peer_reply={"why": HOSTILE}))
+    finally:
+        cli.logger.removeHandler(handler)
+        cli.logger.setLevel(previous_level)
+
+    output = stream.getvalue()
+    assert "peer reply queue=HOSTILE" in output
+    assert "peer reply why=HOSTILE" in output
+    assert "\x1b" not in output
+    assert "\u202e" not in output
 
 
 def _construct(kind: str, **kwargs: Any) -> Any:
