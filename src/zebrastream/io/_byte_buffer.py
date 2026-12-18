@@ -243,8 +243,8 @@ class AsyncByteBuffer:
         Safe to call multiple times.
         """
         self._closed = True
-        self._data_available.set()   # wake waiting readers
-        self._buffer_empty.set()     # wake waiting drain() calls
+        self._data_available.set()  # wake waiting readers
+        self._buffer_empty.set()  # wake waiting drain() calls
         self._space_available.set()  # wake waiting write() calls
 
     async def drain(self) -> None:

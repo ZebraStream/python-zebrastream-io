@@ -30,6 +30,7 @@ from zebrastream.io.file import Writer
 
 app = typer.Typer()
 
+
 @app.command()
 def main(
     stream_path: str = typer.Argument(..., help="ZebraStream stream path (e.g., '/my-stream')"),
@@ -38,16 +39,19 @@ def main(
     block_size: int = typer.Option(4096, help="Size of data blocks to read from stdin (default: 4096 bytes)"),
     timeout: int = typer.Option(None, help="Connect timeout in seconds (default: None)"),
 ):
-    """Read data from stdin and stream it to ZebraStream using AsyncWriter."""
-    
+    """Read data from stdin and stream it to ZebraStream using the synchronous Writer."""
+
     try:
-        with Writer(stream_path=stream_path, access_token=access_token, content_type=content_type, connect_timeout=timeout) as writer:
+        with Writer(
+            stream_path=stream_path, access_token=access_token, content_type=content_type, connect_timeout=timeout
+        ) as writer:
             with GzipFile(fileobj=writer, mode="wb") as fz:
                 while data := sys.stdin.buffer.read(block_size):
                     fz.write(data)
     except Exception as e:
         logging.error(f"Broken stream: {e}")
         sys.exit(1)
+
 
 if __name__ == "__main__":
     app()

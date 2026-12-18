@@ -1,38 +1,25 @@
 # SPDX-License-Identifier: MIT
+from __future__ import annotations
+
 """
 Tests for abort-on-error behaviour in AsyncWriter / Writer.
 
 Unit tests run without network access.
-Integration tests require the real relay (test-read.yaml / test-write.yaml)
-and can be selected via: pytest -m integration
+Integration tests require the real relay and the environment variables
+documented in ``tests/integration_config.py``; select them via:
+
+    pytest -m integration
 """
 
 import asyncio
+import logging
 import threading
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-WRITE_CONFIG = Path(__file__).parent.parent / "test-write.yaml"
-READ_CONFIG = Path(__file__).parent.parent / "test-read.yaml"
-
-
-def _load_yaml(path: Path) -> dict:
-    """Load a YAML file without importing yaml at module level."""
-    import yaml  # type: ignore[import]
-
-    with open(path) as fh:
-        return yaml.safe_load(fh)
-
-
-def _have_test_configs() -> bool:
-    return WRITE_CONFIG.exists() and READ_CONFIG.exists()
-
+from tests import integration_config
+from tests._staged_helpers import make_writer as _make_writer
 
 # ---------------------------------------------------------------------------
 # Unit tests — AsyncWriter.abort()
@@ -42,14 +29,9 @@ def _have_test_configs() -> bool:
 class TestAsyncWriterAbort:
     """Unit tests for AsyncWriter.abort() — no network required."""
 
-    def _make_writer(self) -> "AsyncWriter":
-        from zebrastream.io._core import AsyncWriter
-
-        return AsyncWriter(stream_path="/test", access_token="fake")
-
     def test_abort_without_task_marks_closed(self):
         """abort() on a never-started writer sets _closed without error."""
-        writer = self._make_writer()
+        writer = _make_writer()
         assert not writer._closed
 
         asyncio.run(writer.abort())
@@ -59,7 +41,7 @@ class TestAsyncWriterAbort:
 
     def test_abort_is_idempotent(self):
         """Calling abort() twice must not raise."""
-        writer = self._make_writer()
+        writer = _make_writer()
 
         async def _run():
             await writer.abort()
@@ -70,7 +52,7 @@ class TestAsyncWriterAbort:
 
     def test_abort_cancels_running_upload_task(self):
         """abort() cancels an in-progress upload task."""
-        writer = self._make_writer()
+        writer = _make_writer()
 
         # Plant a never-finishing coroutine as the upload task
         async def _never_finishes():
@@ -95,14 +77,9 @@ class TestAsyncWriterAbort:
 class TestAsyncWriterAexit:
     """Unit tests for the __aexit__ routing logic — no network required."""
 
-    def _make_writer(self) -> "AsyncWriter":
-        from zebrastream.io._core import AsyncWriter
-
-        return AsyncWriter(stream_path="/test", access_token="fake")
-
     def test_aexit_calls_stop_on_clean_exit(self):
         """__aexit__ must call stop(), not abort(), when no exception is in flight."""
-        writer = self._make_writer()
+        writer = _make_writer()
         writer.stop = AsyncMock()
         writer.abort = AsyncMock()
 
@@ -113,7 +90,7 @@ class TestAsyncWriterAexit:
 
     def test_aexit_calls_abort_when_exception_propagating(self):
         """__aexit__ must call abort(), not stop(), when an exception is in flight."""
-        writer = self._make_writer()
+        writer = _make_writer()
         writer.abort = AsyncMock()
         writer.stop = AsyncMock()
 
@@ -126,9 +103,7 @@ class TestAsyncWriterAexit:
     @pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit, ValueError])
     def test_aexit_abort_for_various_exception_types(self, exc_type):
         """abort() is called regardless of the exception class."""
-        from zebrastream.io._core import AsyncWriter
-
-        writer = AsyncWriter(stream_path="/test", access_token="fake")
+        writer = _make_writer()
         writer.abort = AsyncMock()
         writer.stop = AsyncMock()
 
@@ -159,9 +134,7 @@ class TestWriterExit:
         """__exit__(None, None, None) must call close(), not _abort()."""
         writer = self._make_closed_writer()
 
-        with patch.object(type(writer), "close") as mock_close, patch.object(
-            type(writer), "_abort"
-        ) as mock_abort:
+        with patch.object(type(writer), "close") as mock_close, patch.object(type(writer), "_abort") as mock_abort:
             writer.__exit__(None, None, None)
 
         mock_close.assert_called_once()
@@ -171,9 +144,7 @@ class TestWriterExit:
         """__exit__ with exc_type must call _abort(), not close()."""
         writer = self._make_closed_writer()
 
-        with patch.object(type(writer), "_abort") as mock_abort, patch.object(
-            type(writer), "close"
-        ) as mock_close:
+        with patch.object(type(writer), "_abort") as mock_abort, patch.object(type(writer), "close") as mock_close:
             writer.__exit__(RuntimeError, RuntimeError("boom"), None)
 
         mock_abort.assert_called_once()
@@ -194,6 +165,34 @@ class TestWriterExit:
 
 
 # ---------------------------------------------------------------------------
+# Unit tests — shared reader/writer base behaviour
+# ---------------------------------------------------------------------------
+
+
+class TestStreamBase:
+    """Reader and Writer share the base properties and closed-file mapping."""
+
+    @pytest.mark.parametrize(
+        ("cls_name", "mode", "kind"),
+        [("Writer", "wb", "writer"), ("Reader", "rb", "reader")],
+    )
+    def test_shared_properties(self, cls_name: str, mode: str, kind: str) -> None:
+        import io
+
+        from zebrastream.io import file as zfile
+
+        cls = getattr(zfile, cls_name)
+        assert issubclass(cls, zfile._StreamBase)
+        obj = cls.__new__(cls)
+        object.__setattr__(obj, "_async_manager", None)
+
+        assert isinstance(obj, io.BufferedIOBase)
+        assert obj.mode == mode
+        assert obj.closed is True
+        assert obj.name == f"<zebrastream-closed-{kind}>"
+
+
+# ---------------------------------------------------------------------------
 # Unit tests — _AsyncInstanceManager.abort()
 # ---------------------------------------------------------------------------
 
@@ -207,33 +206,41 @@ class TestAsyncInstanceManagerAbort:
 
         mgr = _AsyncInstanceManager.__new__(_AsyncInstanceManager)
         mgr._is_closed = False
-        mgr._owns_portal = False
         mgr.instance = instance
         mgr.portal = MagicMock()
+        mgr._task_future = MagicMock()
+        mgr._exit_event = MagicMock()
+        mgr._exit_exc = None
         return mgr
 
-    def test_abort_calls_instance_abort_when_available(self):
-        """abort() should prefer instance.abort() over instance.stop()."""
+    def test_abort_exits_cm_with_exception_in_flight(self):
+        """abort() releases the parked task with an exception so the CM aborts."""
+        from zebrastream.io.file import _SyncAbort
+
         instance = MagicMock(spec=["abort", "stop"])
         mgr = self._make_manager(instance)
+        task_future = mgr._task_future
+        event = mgr._exit_event
 
         mgr.abort()
 
-        # abort was called via the portal
         mgr.portal.call.assert_called_once()
-        call_kwargs = mgr.portal.call.call_args
-        assert call_kwargs.kwargs["callable"] == instance.abort
+        assert mgr.portal.call.call_args.kwargs["callable"] == event.set
+        task_future.result.assert_called_once()
+        assert isinstance(mgr._exit_exc, _SyncAbort)
+        assert mgr._exit_info()[0] is _SyncAbort
 
-    def test_abort_falls_back_to_stop_when_no_abort(self):
-        """abort() falls back to stop() when instance has no abort method."""
-        instance = MagicMock(spec=["stop"])  # no abort attribute
+    def test_close_exits_cm_cleanly(self):
+        """close() releases the parked task without an exception (clean stop)."""
+        instance = MagicMock(spec=["abort", "stop"])
         mgr = self._make_manager(instance)
+        task_future = mgr._task_future
 
-        mgr.abort()
+        mgr.close()
 
-        mgr.portal.call.assert_called_once()
-        call_kwargs = mgr.portal.call.call_args
-        assert call_kwargs.kwargs["callable"] == instance.stop
+        task_future.result.assert_called_once()
+        assert mgr._exit_exc is None
+        assert mgr._exit_info() == (None, None, None)
 
     def test_abort_is_idempotent(self):
         """abort() called twice must not forward to the portal the second time."""
@@ -255,6 +262,37 @@ class TestAsyncInstanceManagerAbort:
         assert mgr.instance is None
         assert mgr._is_closed
 
+    @pytest.mark.parametrize("method_name", ["close", "abort"])
+    def test_exit_failure_still_closes_portal_and_reraises(self, method_name: str) -> None:
+        """A failing staged-CM exit still closes the portal and propagates the error."""
+        instance = MagicMock(spec=["abort", "stop"])
+        mgr = self._make_manager(instance)
+        mgr._task_future.result.side_effect = RuntimeError("exit failed")
+
+        with pytest.raises(RuntimeError, match="exit failed"):
+            getattr(mgr, method_name)()
+
+        mgr.portal.close.assert_called_once()
+        assert mgr.instance is None
+        assert mgr._is_closed
+
+    @pytest.mark.parametrize(("method_name", "label"), [("close", "cleanup"), ("abort", "abort cleanup")])
+    def test_portal_close_failure_is_logged_not_raised(
+        self, method_name: str, label: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A failing portal close during cleanup is logged with the right label."""
+        instance = MagicMock(spec=["abort", "stop"])
+        mgr = self._make_manager(instance)
+        mgr.portal.close.side_effect = RuntimeError("portal close failed")
+
+        with caplog.at_level(logging.ERROR, logger="zebrastream.io.file"):
+            getattr(mgr, method_name)()
+
+        assert mgr.portal.close.call_count == 1
+        assert mgr.instance is None
+        assert mgr._is_closed
+        assert f"Error closing portal during {label}" in [record.getMessage() for record in caplog.records]
+
 
 # ---------------------------------------------------------------------------
 # Integration tests
@@ -262,7 +300,10 @@ class TestAsyncInstanceManagerAbort:
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not _have_test_configs(), reason="test-read.yaml / test-write.yaml not found")
+@pytest.mark.skipif(
+    not integration_config.is_configured(),
+    reason="integration env vars not set",
+)
 class TestAbortIntegration:
     """
     Integration tests that connect to the real relay.
@@ -273,11 +314,10 @@ class TestAbortIntegration:
 
     TIMEOUT_SECONDS = 60  # relay connect timeout
 
-    def _write_cfg(self) -> dict:
-        return _load_yaml(WRITE_CONFIG)
-
-    def _read_cfg(self) -> dict:
-        return _load_yaml(READ_CONFIG)
+    def _connect_kwargs(self) -> dict[str, object]:
+        kwargs = integration_config.connect_kwargs()
+        kwargs.setdefault("connect_timeout", self.TIMEOUT_SECONDS)
+        return kwargs
 
     def test_abort_mid_stream_causes_reader_error(self):
         """
@@ -286,8 +326,8 @@ class TestAbortIntegration:
         """
         from zebrastream.io.file import Reader, Writer
 
-        write_cfg = self._write_cfg()
-        read_cfg = self._read_cfg()
+        stream_path = integration_config.unique_stream_path("abort-mid-stream")
+        kwargs = self._connect_kwargs()
 
         writer_exc: list[BaseException] = []
         reader_exc: list[BaseException] = []
@@ -296,10 +336,9 @@ class TestAbortIntegration:
         def writer_thread() -> None:
             try:
                 with Writer(
-                    stream_path=write_cfg["stream_path"],
-                    access_token=write_cfg.get("access_token"),
-                    connect_api_url=write_cfg.get("connect_url"),
-                    connect_timeout=write_cfg.get("connect_timeout", 60),
+                    stream_path=stream_path,
+                    access_token=integration_config.write_token(),
+                    **kwargs,
                 ) as w:
                     w.write(b"partial data - abort incoming")
                     w.flush()
@@ -313,10 +352,9 @@ class TestAbortIntegration:
         def reader_thread() -> None:
             try:
                 with Reader(
-                    stream_path=read_cfg["stream_path"],
-                    access_token=read_cfg.get("access_token"),
-                    connect_api_url=read_cfg.get("connect_url"),
-                    connect_timeout=read_cfg.get("connect_timeout"),
+                    stream_path=stream_path,
+                    access_token=integration_config.read_token(),
+                    **kwargs,
                 ) as r:
                     # read() will block until data arrives or stream ends
                     chunk = r.read()
@@ -352,8 +390,8 @@ class TestAbortIntegration:
         """
         from zebrastream.io.file import Reader, Writer
 
-        write_cfg = self._write_cfg()
-        read_cfg = self._read_cfg()
+        stream_path = integration_config.unique_stream_path("clean-write")
+        kwargs = self._connect_kwargs()
 
         payload = b"hello from clean write test"
         writer_exc: list[BaseException] = []
@@ -363,10 +401,9 @@ class TestAbortIntegration:
         def writer_thread() -> None:
             try:
                 with Writer(
-                    stream_path=write_cfg["stream_path"],
-                    access_token=write_cfg.get("access_token"),
-                    connect_api_url=write_cfg.get("connect_url"),
-                    connect_timeout=write_cfg.get("connect_timeout", 60),
+                    stream_path=stream_path,
+                    access_token=integration_config.write_token(),
+                    **kwargs,
                 ) as w:
                     w.write(payload)
             except Exception as exc:
@@ -375,10 +412,9 @@ class TestAbortIntegration:
         def reader_thread() -> None:
             try:
                 with Reader(
-                    stream_path=read_cfg["stream_path"],
-                    access_token=read_cfg.get("access_token"),
-                    connect_api_url=read_cfg.get("connect_url"),
-                    connect_timeout=read_cfg.get("connect_timeout"),
+                    stream_path=stream_path,
+                    access_token=integration_config.read_token(),
+                    **kwargs,
                 ) as r:
                     reader_data.append(r.read())
             except Exception as exc:

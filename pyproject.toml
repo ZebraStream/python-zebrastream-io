@@ -16,7 +16,7 @@ python = ">=3.10"
 aiohttp = "^3.12.14"
 anyio = "^4.9.0"
 cryptography = ">=41.0"
-age-rt = "^0.2.2"
+age-rt = "^0.3.0"
 
 # CLI optional extras
 typer = { version = "^0.16.0", optional = true }
@@ -45,10 +45,19 @@ select = ["F", "I", "UP"]
 
 [tool.pytest.ini_options]
 markers = [
-    "integration: tests that connect to the real relay (deselected by default)",
+    "integration: live tests that connect to the real relay (deselected by default)",
+    "slow: live tests that take minutes to run (deselected with the integration marker by default)",
 ]
 testpaths = ["tests"]
+addopts = "-m 'not integration'"
 
 [tool.mypy]
 python_version = "3.10"
 strict = true
+mypy_path = "src"
+explicit_package_bases = true
+files = ["src/zebrastream/io"]
+
+[[tool.mypy.overrides]]
+module = ["age_rt", "age_rt.*"]
+ignore_missing_imports = true

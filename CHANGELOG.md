@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `zebrastream.io.aio` exposes the staged async Connect API. `Connector.wait()`
+  returns an `Offer` that is accepted, rejected or withdrawn; `open_reader()` /
+  `open_writer()` do wait, decision and data phase in one `async with`. Handshake
+  `params` and `reply` maps are supported, and the peer's maps are available as
+  `peer_params` / `peer_reply` (untrusted text).
+- `OfferLostError`, `OfferDecidedError`, `PeerDeclinedTransferError` and
+  `PeerNotArrivedError`. `PeerRejectedError` now carries the peer's message,
+  params, reply and retry hint.
+
+### Changed
+
+- **Breaking:** the client implements the redesigned Connect API and needs a
+  matching service. The wait is a `POST` to `{stream}:wait`, the Connect URL is
+  an opaque prefix that includes `/v0` (default
+  `https://connect.zebrastream.io/v0`), and stream addresses use lowercase
+  `[a-z0-9._-]` segments.
+- **Breaking:** each transfer token serves exactly one data request. Only a Data
+  API `429` is retried (after `retry-after`); any other failure needs a fresh
+  handshake, and a `401` fails immediately with `AuthenticationError`.
+- **Breaking:** `connect_retries` and `--connect-retries` are removed.
+- **Breaking:** the synchronous facade raises the matching stdlib `OSError`
+  subclass (for example `PermissionError` or `TimeoutError`), with the SDK
+  exception in `__cause__`.
+- The `age-rt` dependency is now `^0.3.0`.
+
+### Fixed
+
+- Synchronous streams: `close()` from another thread now makes a blocked
+  `read()` / `write()` raise `ValueError` instead of returning `None` or
+  reporting success. An interrupt (Ctrl-C) while waiting for a peer cancels the
+  background task, and the interpreter no longer hangs at exit.
+- `Writer.close()` clears its state even when it fails, like `Reader.close()`.
+- Pickling or copying a `ConnectionFailedError` / `ConnectionTimeoutError` no
+  longer duplicates the message.
+- A failed download no longer logs a spurious warning when it stops.
+
 ## [0.5.4] - 2026-05-28
 
 ### Added

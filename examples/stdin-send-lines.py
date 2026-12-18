@@ -30,6 +30,7 @@ import zebrastream.io.file as zsfile
 
 app = typer.Typer()
 
+
 @app.command()
 def main(
     stream_path: str = typer.Argument(..., help="ZebraStream stream path (e.g., '/my-stream')"),
@@ -39,11 +40,17 @@ def main(
     timeout: int = typer.Option(None, help="Connect timeout in seconds (default: None)"),
 ):
     """Read lines from stdin and stream them to ZebraStream using Writer."""
-    
+
     # Force line buffering for immediate line availability
     # sys.stdin.reconfigure(line_buffering=True)
 
-    with zsfile.open(mode="wt", stream_path=stream_path, access_token=access_token, content_type=content_type, connect_timeout=timeout) as f:
+    with zsfile.open(
+        mode="wt",
+        stream_path=stream_path,
+        access_token=access_token,
+        content_type=content_type,
+        connect_timeout=timeout,
+    ) as f:
         lines_gen = sys.stdin if number_lines <= 0 else itertools.islice(sys.stdin, number_lines)
         try:
             for line in lines_gen:
@@ -53,6 +60,7 @@ def main(
         except Exception as e:
             logging.error(f"Broken stream: {e}")
             sys.exit(1)
+
 
 if __name__ == "__main__":
     app()

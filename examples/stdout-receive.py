@@ -38,7 +38,7 @@ def main(
     timeout: int = typer.Option(None, help="Connect timeout in seconds (default: None)"),
 ):
     """Read data from ZebraStream and write it to stdout."""
-    
+
     try:
         with zsfile.open(mode="rb", stream_path=stream_path, access_token=access_token, connect_timeout=timeout) as f:
             while data := f.read(block_size):
@@ -46,6 +46,7 @@ def main(
     except Exception as e:
         logging.error(f"Broken stream: {e}")
         sys.exit(1)
+
 
 if __name__ == "__main__":
     app()

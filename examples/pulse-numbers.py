@@ -27,6 +27,7 @@ import zebrastream.io.file as zsfile
 
 app = typer.Typer()
 
+
 @app.command()
 def main(
     stream_path: str = typer.Argument(..., help="ZebraStream stream path (e.g., '/my-stream')"),
@@ -39,10 +40,15 @@ def main(
     """Stream events with delay to ZebraStream using Writer."""
 
     try:
-        with zsfile.open(mode="wt", stream_path=stream_path, access_token=access_token, content_type=content_type, connect_timeout=timeout) as f:
-            
+        with zsfile.open(
+            mode="wt",
+            stream_path=stream_path,
+            access_token=access_token,
+            content_type=content_type,
+            connect_timeout=timeout,
+        ) as f:
             counter = itertools.islice(itertools.count(), number_events) if number_events > 0 else itertools.count()
-            
+
             for i in counter:
                 sys.stderr.write(f"Sending event: {i}\n")
                 f.write(f"Event {i}\n")
@@ -51,6 +57,7 @@ def main(
     except Exception as e:
         logging.error(f"Broken stream: {e}")
         sys.exit(1)
-        
+
+
 if __name__ == "__main__":
     app()

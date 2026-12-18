@@ -2,14 +2,14 @@
 
 [[package]]
 name = "age-rt"
-version = "0.2.2"
+version = "0.3.0"
 description = "A minimalistic Python implementation of age-encryption.org including an unofficial real-time variant."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "age_rt-0.2.2-py3-none-any.whl", hash = "sha256:3f24e9850dbdc992c0511225c7a195fe88611d6a3b20d91e76c1684fc960e868"},
-    {file = "age_rt-0.2.2.tar.gz", hash = "sha256:88f05d71e6adf6edcc0ce4515bbe8945a42b1158b0786d3e97fa5d5d811903d8"},
+    {file = "age_rt-0.3.0-py3-none-any.whl", hash = "sha256:11e68a6f782ff1a5e0acba15eb85f09ee7fa98e6671fc99dfde951aa5f4d27f8"},
+    {file = "age_rt-0.3.0.tar.gz", hash = "sha256:58adef4345bef7346d32747c6853427537ae1cd10363c1e92fe62d4e1e709a53"},
 ]
 
 [package.dependencies]
@@ -1601,4 +1601,4 @@ cli = ["confuse", "typer"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10"
-content-hash = "cb6a413a62a01b413e3b7d9ac975ffd7f9fcbc7d0cf67f1327dc0ec8bb283911"
+content-hash = "d1a19b5526bbeb89b672a185030ae93aa5c423b4a3d47068219302bbcb7a85d6"

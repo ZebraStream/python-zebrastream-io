@@ -3,7 +3,7 @@
 ZebraStream Gzip Decompression Receive Example
 
 This script demonstrates how to receive gzip-compressed data from a ZebraStream
-endpoint and decompress it on-the-fly while writing to stdout. It uses the 
+endpoint and decompress it on-the-fly while writing to stdout. It uses the
 synchronous Reader with Python's GzipFile to handle compressed streams.
 
 This example showcases:
@@ -30,6 +30,7 @@ import zebrastream.io.file as zsfile
 
 app = typer.Typer()
 
+
 @app.command()
 def main(
     stream_path: str = typer.Argument(..., help="ZebraStream stream path (e.g., '/my-stream')"),
@@ -38,9 +39,11 @@ def main(
     timeout: int = typer.Option(None, help="Connect timeout in seconds (default: None)"),
 ):
     """Read data from ZebraStream and write it to stdout."""
-    
+
     try:
-        with zsfile.open(mode="rb", stream_path=stream_path, access_token=access_token, connect_timeout=timeout) as reader:
+        with zsfile.open(
+            mode="rb", stream_path=stream_path, access_token=access_token, connect_timeout=timeout
+        ) as reader:
             with GzipFile(fileobj=reader, mode="rb") as fz:
                 while data := fz.read(block_size):
                     sys.stdout.buffer.write(data)
@@ -48,6 +51,7 @@ def main(
     except Exception as e:
         logging.error(f"Broken stream: {e}")
         sys.exit(1)
+
 
 if __name__ == "__main__":
     app()

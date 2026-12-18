@@ -7,20 +7,34 @@ Python IO interface for ZebraStream data streaming services.
 
 ## Features
 - File-like synchronous interface for ZebraStream data streams
-- Async interface (internal, subject to change)
-- Easily extensible for other IO interfaces
+- Optional end-to-end encryption (age-rt for real-time, standard age for bulk)
+- Staged async interface (`zebrastream.io.aio`, subject to change)
+- `zebrastream` command-line tool (optional extra)
 
 ## Installation
 
 ```bash
 pip install zebrastream-io
+pip install zebrastream-io[cli]   # with the command-line tool
 ```
+
+Python 3.10 or newer is required. This version needs a ZebraStream service that
+implements the redesigned Connect API; see the
+[changelog](https://github.com/ZebraStream/python-zebrastream-io/blob/main/CHANGELOG.md)
+for what changed.
 
 ## Usage
 
 ### Synchronous file-like interface
 
-The synchronous interface provides a familiar, file-like API for reading from and writing to ZebraStream data streams. This design allows you to interact with remote streams using standard Python file IO, making integration with existing codebases straightforward. The goal is to offer a simple and reliable way to handle streaming data without requiring knowledge of asynchronous programming or custom protocols.
+The synchronous interface is a familiar file-like API for reading from and
+writing to ZebraStream data streams, so you can use standard Python file IO
+without writing asynchronous code. `open()` waits for the peer, completes the
+Connect handshake, and then streams data.
+
+The `access_token` argument is your Connect API key. It is sent only as an
+`Authorization: Bearer` header and is never logged. Tokens and URLs issued by
+the service are credentials too: do not store or display them.
 
 #### Producer
 
@@ -35,9 +49,20 @@ with zsfile.open(mode="w", stream_path="/my-stream", access_token=token) as f:
     f.write("This is ZebraStream")
 ```
 
+#### Consumer
+
+```python
+import zebrastream.io.file as zsfile
+
+with zsfile.open(mode="r", stream_path="/my-stream", access_token=token) as f:
+    for line in f:
+        print(line, end="")
+```
+
 #### Real-time log streaming
 
-For real-time applications like log streaming, use `auto_flush_delay` to automatically flush buffered data:
+For real-time applications like log streaming, use `auto_flush_delay` to
+automatically flush buffered data:
 
 ```python
 import zebrastream.io.file as zsfile
@@ -53,32 +78,53 @@ with zsfile.open(mode="w", stream_path="/logs", access_token=token, auto_flush_d
         # Data is automatically flushed within 5 seconds
 ```
 
-Use `auto_flush_delay=0` for alerts and metrics where every millisecond counts. Use timer-based flushing (1+ seconds) for logs where you can tolerate a few seconds of delay.
+Use `auto_flush_delay=0` for alerts and metrics where every millisecond counts.
+Use timer-based flushing (1+ seconds) for logs where you can tolerate a few
+seconds of delay.
 
-#### Consumer
+#### Connect timeout and keepalive
 
-```python
-import zebrastream.io.file as zsfile
+`connect_timeout` bounds *waiting for a peer only* (`ConnectionTimeoutError`
+when it expires). While waiting, the client keeps the connection alive with
+server heartbeats and reconnects automatically if it breaks; the interval is
+`keepalive_interval` (default 30 seconds, `0` disables it). Details are in
+[Connect handshake](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/connect-handshake.md).
 
-with zsfile.open(mode="r", stream_path="/my-stream", access_token=token) as f:
-    for line in f:
-        print(line, end="")
-```
+#### Errors
+
+Failures are raised as `OSError` subclasses that match the underlying SDK
+exception, with the original exception preserved in `__cause__`. For example,
+an authentication failure is a `PermissionError`, an expired `connect_timeout`
+a `TimeoutError`, and a peer that rejected the connection a
+`ConnectionRefusedError`. The full mapping and the peer-related exceptions are
+in [Error handling](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/error-handling.md).
 
 ### End-to-End Encryption
 
 > **⚠️ Experimental:** End-to-end encryption support is currently experimental and subject to change.
 
-ZebraStream supports passphrase-based end-to-end encryption using an encryption scheme derived from [age](https://age-encryption.org/), a simple and secure file encryption format. When encryption is enabled, data is encrypted on the sender side before transmission and can only be decrypted by receivers with the correct passphrase. Follow the general security descriptions of the age project.
+ZebraStream supports passphrase-based end-to-end encryption using an encryption
+scheme derived from [age](https://age-encryption.org/), a simple and secure file
+encryption format. When encryption is enabled, data is encrypted on the sender
+side before transmission and can only be decrypted by receivers with the correct
+passphrase. Follow the general security descriptions of the age project.
 
-Two encryption modes are available via the `encryption_mode` parameter:
+Two encryption modes are available via the `encryption_mode` parameter, which is
+required whenever `passphrase` is set in the Python API:
 
 | Mode | Description | Real-time suitability |
 |------|-------------|----------------------|
 | `"age-rt"` | age-rt format — variable-size chunks, sends data as it becomes available | ✅ Suitable for real-time streaming |
 | `"age"` | Standard age v1 format — fixed 64 KiB blocks | ⚠️ **Not suitable for real-time use** (see below) |
 
-> **Standard age (`"age"`) and real-time streaming:** The standard age format requires each encrypted block to be exactly 64 KiB (the final block may be shorter). This means the writer must accumulate a full 64 KiB of plaintext before it can encrypt and transmit a chunk. As a result, `auto_flush_delay` and manual `flush()` calls have no effect on transmission timing — data will not be sent until the buffer reaches 64 KiB or the stream is closed. Use `"age-rt"` for real-time applications such as log streaming, alerts, or interactive pipelines. Use `"age"` only when compatibility with standard age tooling is required and real-time delivery is not needed (e.g. bulk file transfers).
+> **Standard age (`"age"`) and real-time streaming:** The standard age format
+> requires each encrypted block to be exactly 64 KiB (the final block may be
+> shorter). The writer must therefore accumulate a full 64 KiB of plaintext
+> before it can encrypt and transmit a chunk, so `auto_flush_delay` and manual
+> `flush()` calls have no effect on transmission timing. Use `"age-rt"` for
+> real-time applications such as log streaming, alerts, or interactive
+> pipelines. Use `"age"` only when compatibility with standard age tooling is
+> required and real-time delivery is not needed (e.g. bulk file transfers).
 
 ```python
 import zebrastream.io.file as zsfile
@@ -112,53 +158,47 @@ with zsfile.open(mode="r", stream_path="/my-stream",
 
 ### Async interface (unstable)
 
-Async interface for performing network operations using the asyncio event loop.
+The staged async interface lives in the public module `zebrastream.io.aio`. It
+runs on the asyncio event loop and is built on aiohttp, whose streaming
+response API supports the long-lived Connect wait. It may change without notice
+between releases. Future plans include stabilizing the API and exposing
+standard async streaming interfaces such as asyncio `StreamReader` /
+`StreamWriter`.
 
-This interface is currently non-public and subject to change, as it is under active development. The primary goal is to provide an internal, robust reference implementation for ZebraStream, leveraging Python's async/await syntax. At present, the implementation exclusively supports execution within the asyncio event loop, as it relies on the `httpio` library — the only request library currently offering reliable, full-duplex communication required for complete ZebraStream protocol support.
-
-Future plans include stabilizing the API and exposing standard async streaming interfaces such as asyncio `StreamReader`/`StreamWriter`.
-
-#### Producer
+The handshake is exposed in stages: a `Connector` waits for a peer and returns
+an `Offer`; deciding the offer returns an `Outcome`; the outcome's transfer
+opens the data phase with `AsyncReader.open()` / `AsyncWriter.open()`. The
+shortcuts `open_writer()` and `open_reader()` compose these stages for the
+common case.
 
 ```python
-from zebrastream.io._core import AsyncWriter
 import asyncio
 
-async def main():
-    async with AsyncWriter(stream_path="/my-stream", access_token=token) as writer:
+from zebrastream.io.aio import open_reader, open_writer
+
+async def produce():
+    async with open_writer("/my-stream", access_token=token) as writer:
         await writer.write(b"Hello!")
         await writer.flush()
         await asyncio.sleep(10)
-        await writer.write("This is ZebraStream")
+        await writer.write(b"This is ZebraStream")
 
-asyncio.run(main())
-```
-
-#### Consumer
-
-```python
-from zebrastream.io._core import AsyncReader
-import asyncio
-
-async def main():
-    async with AsyncReader(stream_path="/my-stream", access_token=token) as reader:
+async def consume():
+    async with open_reader("/my-stream", access_token=token) as reader:
         while data := await reader.read_variable_block(4096):
             print(data.decode(), end="")
-
-asyncio.run(main())
 ```
 
 ### Command-Line Interface
 
-A `zebrastream` CLI is included as an optional extra for streaming data between Unix pipelines and ZebraStream streams. The CLI serves as a **reference implementation** showcasing the Python SDK's capabilities, with a focus on **correctness and protocol compliance** rather than maximum performance.
-
-#### Installation
+A `zebrastream` CLI is included as an optional extra for streaming data between
+Unix pipelines and ZebraStream streams. The CLI serves as a **reference
+implementation** showcasing the Python SDK's capabilities, with a focus on
+**correctness and protocol compliance** rather than maximum performance.
 
 ```bash
 pip install zebrastream-io[cli]
 ```
-
-#### Usage
 
 The CLI provides `write` and `read` subcommands with global options:
 
@@ -178,7 +218,6 @@ zebrastream write -s /my-stream --auto-flush-delay 5 -- tail -f /var/log/app.log
 
 # Encrypted real-time streaming (age-rt, default when passphrase is set)
 zebrastream write -s /my-stream --passphrase secret -- tail -f /var/log/app.log
-zebrastream write -s /my-stream --passphrase secret --encryption-mode age-rt -- tail -f /var/log/app.log
 
 # Encrypted bulk transfer with standard age format (not real-time)
 zebrastream write -s /my-stream --passphrase secret --encryption-mode age < large-file.bin
@@ -192,122 +231,46 @@ zebrastream read -s /logs -u | grep ERROR
 
 # Pipe into a consumer command
 zebrastream read -s /my-stream -- tar -xz
-zebrastream read -s /my-stream -- python process.py
 
-# Global options (--log-level, --config-name, --config-file) come before subcommand
+# Global options (--log-level, --config-name, --config-file) come before the subcommand
 zebrastream --log-level info write -s /my-stream --connect-timeout 30 < data.bin
 zebrastream --config-name production read -s /my-stream | jq .
-
-# Stream path can come from config
-zebrastream --config-name production write < data.txt
-
-# Using explicit config file path
-zebrastream --config-file ~/my-zebrastream-config.yaml write -s /my-stream
 
 # Using environment variable for authentication
 ZEBRASTREAM_ACCESS_TOKEN='your_token_here' zebrastream write -s /my-stream < file.txt
 ```
 
-**Configuration Files:** Named configuration files should use the `.yaml` extension and be stored in `~/.config/zebrastream/streams/` for reusable settings. You can also specify an explicit file path with `--config-file`. When both are provided, `--config-file` takes precedence.
-
-Config files must include a `mode` field (`read` or `write`) that matches the subcommand used — this prevents accidentally using a write config with `read` or vice versa. If `stream_path` is included, the `-s/--stream-path` CLI option can be omitted.
-
-You can also specify a `command` in the config to define the producer (for write mode) or consumer (for read mode) command. This makes it easy to reuse complex pipeline configurations. Commands provided via CLI (`--` syntax) take precedence over config commands.
-
-```yaml
-# ~/.config/zebrastream/streams/my-feed.yaml
-# Use with: zebrastream --config-name my-feed read
-
-# Required: must match the subcommand (read or write)
-mode: read
-
-# Stream path (optional if provided on command line)
-stream_path: /userspace/project/my-stream
-
-# Access token — prefer ZEBRASTREAM_ACCESS_TOKEN env var to keep it out of the file
-access_token: YOUR_ACCESS_TOKEN
-
-# Producer/consumer command (optional)
-# For write mode: producer command that generates data
-# For read mode: consumer command that processes data
-# Omit to use stdin (write) or stdout (read) instead
-# command: tar -xz -C /output
-
-# Passphrase for symmetric end-to-end encryption (optional)
-# Both sender and receiver must use the same passphrase
-# Prefer ZEBRASTREAM_PASSPHRASE env var
-# passphrase: your-secret-passphrase
-
-# Encryption mode (optional, write mode only, requires passphrase)
-# "age-rt": variable-size chunks, suitable for real-time streaming (default when passphrase is set)
-# "age":    standard age v1 format, fixed 64 KiB blocks — NOT suitable for real-time use
-# encryption_mode: age-rt
-
-# Content-Type header (optional, write mode only)
-# content_type: application/octet-stream
-
-# Automatic flush delay in seconds (optional, write mode only)
-# Set to 0 for instant flush on every write (low-latency)
-# Set to 1+ for timer-based flushing (balances latency and efficiency)
-# Omit or comment out to disable automatic flushing
-# auto_flush_delay: 5
-
-# Unbuffered output (optional, read mode only, default: false)
-# When true, disables output buffering for real-time streaming
-# Useful for log tailing and interactive output
-# unbuffered_output: true
-
-# Override connect API URL (optional, defaults to ZebraStream cloud)
-# connect_url: https://connect.zebrastream.io/v0/
-
-# Connection timeout in seconds (optional, default: no timeout)
-# connect_timeout: 30
-```
-
-**Command Configuration Examples:**
+Reusable settings live in YAML config files, either named
+(`~/.config/zebrastream/streams/<name>.yaml`, selected with `--config-name`) or
+given explicitly with `--config-file`. A config file can also hold the command
+to run:
 
 ```yaml
-# Producer config - backup database to stream
-# ~/.config/zebrastream/streams/db-backup.yaml
-mode: write
-stream_path: /backups/postgres/production
-command: pg_dump mydb
-```
-
-```yaml
-# Consumer config - extract tarball from stream
 # ~/.config/zebrastream/streams/deploy.yaml
 mode: read
 stream_path: /releases/app/latest
 command: tar -xz -C /var/www/app
 ```
 
-Usage with command in config:
-
 ```bash
-# Uses pg_dump command from config
-zebrastream --config-name db-backup write
-
-# Override config command with CLI
-zebrastream --config-name db-backup write -- pg_dumpall
-
-# Omit command to use stdin instead
-cat local-file.txt | zebrastream --config-name db-backup write
+zebrastream --config-name deploy read
 ```
 
-For more details on configuration, authentication, and advanced options:
-
-```bash
-zebrastream --help
-zebrastream write --help
-zebrastream read --help
-```
+Exit codes and the full config reference are in
+[Command-line interface](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/cli.md).
+`zebrastream --help`, `zebrastream write --help` and `zebrastream read --help`
+list all options.
 
 ## Documentation
-See [ZebraStream documentation](https://help.zebrastream.io/) for more details.
+
+- [ZebraStream documentation](https://help.zebrastream.io/)
+- [Error handling](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/error-handling.md)
+- [Command-line interface](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/cli.md)
+- [Connect handshake](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/connect-handshake.md)
+- [Changelog](https://github.com/ZebraStream/python-zebrastream-io/blob/main/CHANGELOG.md)
 
 ## License
-MIT License. See [LICENSE](./LICENSE) for details.
+MIT License. See [LICENSE](https://github.com/ZebraStream/python-zebrastream-io/blob/main/LICENSE) for details.
 
 ## See also
 - [zebrastream-cli](https://github.com/zebrastream/zebrastream-cli): Command-line tools for ZebraStream cloud service
