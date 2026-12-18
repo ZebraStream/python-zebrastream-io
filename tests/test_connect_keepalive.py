@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Keepalive, heartbeat health and retry-budget behaviour on the wait.
+"""Keepalive, liveness and retry-budget behaviour on the wait.
 
 These are the timing scenarios of the handshake: heartbeat accounting,
 response-body caps, header timeouts and the reconnect budget.  Request shape,

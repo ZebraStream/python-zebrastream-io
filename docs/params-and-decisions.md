@@ -3,9 +3,10 @@
 During the Connect handshake each peer waits for a counterpart, receives an
 offer, and accepts or rejects it. This page describes the optional `params`
 map, the decision `reply` map and the `decide` callback on the synchronous and
-async APIs. Wire details are in [Connect handshake](connect-handshake.md); the
-CLI exposes the same features through `--param`, `--accept-param` and `--reply`
-(see [CLI](cli.md)).
+async APIs, plus `auto_confirm`, which lets the server skip the decision round
+trip. Wire details are in [Connect handshake](connect-handshake.md); the CLI
+exposes the same features through `--param`, `--accept-param`, `--reply` and
+`--auto-confirm` (see [CLI](cli.md)).
 
 ## Concepts
 
@@ -39,6 +40,9 @@ CLI exposes the same features through `--param`, `--accept-param` and `--reply`
   (a Connect-only exchange); the dispatched `Outcome` then has `transfer is
   None` and no data phase follows. It is a normal result in the staged API,
   while the shortcuts raise `PeerDeclinedTransferError`.
+- **Liveness-only offer.** An offer with no reject URL, returned to an
+  `auto_confirm=True` wait when the peer has already accepted. It can only be
+  accepted with a bare `accept()`; rejecting it is not possible.
 - **Untrusted peer data.** `peer_params`, `peer_reply` and a peer's reject
   message are raw text from the other side; `PeerRejectedError` exposes them
   as `peer_message`, `peer_role`, `peer_params`, `peer_reply` and
@@ -195,8 +199,9 @@ Rules for staged decisions:
 - **One decision per offer.** A second `accept()`/`reject()` raises
   `OfferDecidedError`.
 - **Leaving `async with offer`.** Exiting the block without a decision
-  rejects the offer with `offer not accepted`. An exception leaving the block
-  while an accept is in flight withdraws the accept. `offer.withdraw()` is the explicit
+  rejects the offer with `offer not accepted` (a liveness-only offer sends
+  nothing; see `auto_confirm` below). An exception leaving the block while an
+  accept is in flight withdraws the accept. `offer.withdraw()` is the explicit
   cancel: a held accept raises `WithdrawnError`, an undecided offer is
   released with a reject, and if dispatch already won the race the outcome
   stands. Plain task cancellation (`task.cancel()`, an `asyncio` timeout) only
@@ -210,3 +215,41 @@ Rules for staged decisions:
   `offer.reject(message, retry_after=..., reply=...)` returns after sending
   the reject; call `wait()` again for the next peer.
 
+## `auto_confirm`
+
+`Connector.wait(auto_confirm=True)` and the `open_reader()` / `open_writer()`
+shortcuts accept a keyword-only `auto_confirm` bool (default `False`). The
+synchronous `open()`, `open_cached()`, `Reader` and `Writer` accept the same
+option. `auto_confirm=True` sends the wire `confirm=auto` and tells the server
+this peer's consent is implied, saving the decision round trip.
+
+`auto_confirm` must be a `bool`; any other value raises `TypeError`.
+`auto_confirm=True` cannot be combined with `decide`: a decision needs the
+manual round trip, and a liveness-only offer cannot be rejected.
+`Connector.wait()` raises `TypeError` immediately for a non-bool
+`auto_confirm`. The shortcuts validate when their context manager is entered
+and the synchronous facade at construction, still before any network use:
+they raise `ValueError` for the combination and `TypeError` for a non-bool.
+
+An `auto_confirm=True` wait can be answered in three ways:
+
+1. **Dispatched outcome.** `wait()` returns an `Outcome` directly, including
+   a Connect-only/veto outcome whose `transfer` is `None` (a normal result).
+   The shortcuts open the data phase directly from a non-veto outcome and
+   raise `PeerDeclinedTransferError` when `transfer` is `None`.
+2. **Full offer.** A non-conforming server may send a full `Offer` instead of
+   the dispatched outcome or liveness-only offer. The staged API can still
+   decide it with `accept()`/`reject()`; the shortcuts and synchronous facade
+   accept it with a bare accept.
+3. **Liveness-only offer.** The peer already accepted, so the offer has no
+   reject URL and `offer.liveness_only` is `True`. Only a bare `accept()` is
+   allowed: a non-empty `reply` or `transfer=False` raises `ValueError` and
+   leaves the offer undecided, and `reject()` raises `ValueError`.
+   `withdraw()` or leaving `async with offer` undecided sends nothing; the
+   session expires on its own.
+
+A manual wait (`auto_confirm=False`) expects a full offer; a dispatched
+outcome or a liveness-only offer from a non-conforming server is a protocol
+error. The CLI exposes `--auto-confirm`; it exits with a usage error when
+accept rules, reply templates or `--reject-unknown-params` are configured,
+because those require the manual round trip (see [CLI](cli.md)).

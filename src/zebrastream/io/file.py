@@ -787,6 +787,7 @@ def open(
     *,
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
+    auto_confirm: bool = False,
     **kwargs: Any,
 ) -> "Reader": ...
 @overload
@@ -796,6 +797,7 @@ def open(
     *,
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
+    auto_confirm: bool = False,
     **kwargs: Any,
 ) -> "Writer": ...
 @overload
@@ -805,6 +807,7 @@ def open(
     *,
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
+    auto_confirm: bool = False,
     **kwargs: Any,
 ) -> io.TextIOWrapper: ...
 @overload
@@ -814,6 +817,7 @@ def open(
     *,
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
+    auto_confirm: bool = False,
     **kwargs: Any,
 ) -> IO[Any]: ...
 def open(
@@ -822,6 +826,7 @@ def open(
     *,
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
+    auto_confirm: bool = False,
     **kwargs: Any,
 ) -> Any:
     """
@@ -837,6 +842,10 @@ def open(
             ``retry_after`` and a ``reply`` map) and wait for the next peer. A
             coroutine function or an awaitable result raises ``TypeError``; an exception
             rejects the offer with ``UNDECIDED_REJECT_MESSAGE`` and propagates unchanged.
+        auto_confirm (bool): If True (default False), let the server skip the
+            decision round trip. Requires ``decide is None``; a non-bool value
+            raises ``TypeError`` and ``auto_confirm=True`` with ``decide`` raises
+            ``ValueError`` before any network use.
         **kwargs (Any): Stream configuration passed to Reader or Writer. These may include:
 
             - stream_path (str, required): The ZebraStream path (e.g., '/my-stream')
@@ -895,10 +904,11 @@ def open(
           and ``f.buffer.peer_reply``.
 
     Raises:
-        ValueError: If mode is not supported.
-        TypeError: If ``decide`` is a coroutine function, returns an
-            awaitable or a value other than ``Accept``/``Reject``, or an
-            option is unknown.
+        ValueError: If mode is not supported, or ``auto_confirm=True`` is
+            combined with ``decide``.
+        TypeError: If ``auto_confirm`` is not a ``bool``, ``decide`` is a
+            coroutine function, returns an awaitable or a value other than
+            ``Accept``/``Reject``, or an option is unknown.
         RuntimeError: If a stream method is called from the event-loop thread
             itself.
         PermissionError: If authentication or authorization fails (HTTP 401/403).
@@ -918,7 +928,9 @@ def open(
     if mode not in ("r", "rt", "rb", "w", "wt", "wb"):
         logger.error(f"Unsupported mode: {mode!r}")
         raise ValueError(f"Unsupported mode: {mode!r}. Supported: 'r', 'rt', 'rb', 'w', 'wt', 'wb'.")
-    stream: Reader | Writer = (Reader if mode[0] == "r" else Writer)(params=params, decide=decide, **kwargs)
+    stream: Reader | Writer = (Reader if mode[0] == "r" else Writer)(
+        params=params, decide=decide, auto_confirm=auto_confirm, **kwargs
+    )
     if mode.endswith("b"):
         return stream
     wrapper = io.TextIOWrapper(stream, encoding=encoding)
@@ -934,6 +946,7 @@ def open_cached(
     chunk_size: int = 1024 * 1024,
     params: Mapping[str, str] | None = None,
     decide: Callable[[Offer], Accept | Reject] | None = None,
+    auto_confirm: bool = False,
     **kwargs: Any,
 ) -> Iterator[IO[Any]]:
     """
@@ -954,6 +967,8 @@ def open_cached(
         params (Mapping[str, str] | None): Optional parameter map sent with each Connect wait.
         decide (Callable[[Offer], Accept | Reject] | None): Synchronous decision callback
             run on the calling thread (see `open()`).
+        auto_confirm (bool): If True (default False), let the server skip the
+            decision round trip; see `open()`. Requires ``decide is None``.
         **kwargs (Any): Stream configuration passed to Reader (see `open()`), e.g.
             stream_path, access_token, connect_timeout.
 
@@ -971,14 +986,15 @@ def open_cached(
         - REQUIRES a 'with' statement.
 
     Raises:
-        ValueError: If mode is not 'rb', 'r' or 'rt'.
+        ValueError: If mode is not 'rb', 'r' or 'rt', or ``auto_confirm=True``
+            is combined with ``decide``.
         TypeError: As in `open()`.
         OSError: For any SDK failure, mapped as in `open()`.
     """
     if mode not in ("rb", "r", "rt"):
         logger.error(f"Unsupported mode for open_cached: {mode!r}")
         raise ValueError(f"Unsupported mode for open_cached: {mode!r}. Supported: 'rb', 'r', 'rt'.")
-    with Reader(params=params, decide=decide, **kwargs) as reader:
+    with Reader(params=params, decide=decide, auto_confirm=auto_confirm, **kwargs) as reader:
         with seekable_from_stream(reader, chunk_size) as tmp:
             if mode == "rb":
                 yield tmp
@@ -1003,6 +1019,7 @@ class _StreamBase(io.BufferedIOBase):
         *,
         params: Mapping[str, str] | None = None,
         decide: Callable[[Offer], Accept | Reject] | None = None,
+        auto_confirm: bool = False,
         **kwargs: Any,
     ) -> None:
         """
@@ -1012,6 +1029,8 @@ class _StreamBase(io.BufferedIOBase):
             params: Optional parameter map sent with each Connect wait.
             decide: Synchronous decision callback run on the calling thread
                 (``Offer -> Accept | Reject``).  Must not be a coroutine function.
+            auto_confirm: If True (default False), let the server skip the
+                decision round trip (requires ``decide is None``).
             **kwargs: Options passed to the underlying async stream. These may include:
 
                 - ``stream_path`` (str, required): The ZebraStream path (e.g. ``"/my-stream"``).
@@ -1042,6 +1061,7 @@ class _StreamBase(io.BufferedIOBase):
                     **kwargs,
                     params=params,
                     decide=None if bridge is None else bridge.bridge,
+                    auto_confirm=auto_confirm,
                     _offer_sink=sink,
                 ),
                 decide_bridge=bridge,

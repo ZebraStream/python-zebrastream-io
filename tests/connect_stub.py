@@ -32,9 +32,9 @@ Scope of this module
 The stub implements both the **wait side** and the **decision side**
 (``PUT`` on ``accept.url`` / ``reject.url``), the turn order (``T1`` is the
 first peer, ``T2`` the second; tests use these names throughout),
-held/detached/re-attached decisions, answer retention and the transfer veto.
-See the decision section below for the server model and the fault hooks for
-the client tests.
+held/detached/re-attached decisions, answer retention, the transfer veto and
+the fast path for ``confirm=auto``.  See the decision section below for the
+server model and the fault hooks for the client tests.
 
 Wait side
 ---------
@@ -48,9 +48,9 @@ Wait side
   raw-body cap (default 4096 bytes, :attr:`ConnectStub.body_cap`) is checked
   before the content type.  ``413``/``415``/``422`` never register a wait.
 * Only ``mode``, ``timeout``, ``keepalive`` and ``confirm`` are accepted as
-  query members.  ``confirm`` is ``manual``; the former ``ack`` member is
-  unknown and answers ``422``, as do ``decision`` and ``access_token``.
-  Unknown, repeated or invalid members answer ``422``.
+  query members.  ``confirm`` is ``manual`` (default) or ``auto``; the former
+  ``ack`` member is unknown and answers ``422``, as do ``decision`` and
+  ``access_token``.  Unknown, repeated or invalid members answer ``422``.
 * Validation order: draining (``503``, ``:wait`` only, before a decision
   ``PUT``) first, then rate limiting, then routing/method and query/body
   validation, then authentication.
@@ -61,6 +61,10 @@ Wait side
   ``urn:zebrastream:problem:<code>`` with ``title``/``status``/``detail``;
   ``422`` adds an ``errors`` list and streamed problems add a ``headers``
   member.
+* ``confirm=manual|auto`` freshness is evaluated on the wait side: a fresh auto
+  peer implies consent, a stale one receives a liveness-only offer (no
+  ``reject``).  When every consent is implied and fresh the outcome is
+  delivered on the waits.
 * The waiting room is newest-wins per stream+role, the stream has a single
   negotiation slot, and a peer is silently requeued when the first peer never
   decides or its offer was lost.
@@ -176,6 +180,7 @@ from multidict import CIMultiDict, MultiDict
 
 Role = Literal["reader", "writer"]
 WaitMode = Literal["read", "write"]
+ConfirmMode = Literal["manual", "auto"]
 
 PROBLEM_PREFIX: Final = "urn:zebrastream:problem:"
 
@@ -518,6 +523,7 @@ class _Decision:
     message: str | None = None
     retry_after: int | None = None
     attached: bool = True
+    implied: bool = False
     answer: _WaitOutcome | None = None
     signature: tuple[Any, ...] | None = None
     """Normalized identity of the decision (kind + normalized body)."""
@@ -536,6 +542,7 @@ class _Waiter:
     keepalive: float
     streamed: bool
     timeout: float | None
+    confirm: ConfirmMode
     registered_at: float
     future: asyncio.Future[_WaitOutcome]
     drop_after_match: bool = False
@@ -561,6 +568,7 @@ class _Session:
     expires_in: int
     peers: dict[Role, _Waiter] = field(default_factory=dict)
     peer_states: dict[Role, str] = field(default_factory=dict)
+    offer_kinds: dict[Role, str | None] = field(default_factory=dict)
     decisions: dict[Role, _Decision | None] = field(default_factory=dict)
     decision_tokens: dict[Role, str] = field(default_factory=dict)
     decision_deadlines: dict[Role, float] = field(default_factory=dict)
@@ -671,6 +679,7 @@ class StubPeer:
         *,
         keepalive: int = 0,
         timeout: int | None = None,
+        confirm: ConfirmMode = "manual",
         params: Mapping[str, str] | None = None,
     ) -> None:
         self._stub = stub
@@ -678,6 +687,7 @@ class StubPeer:
         self.path = path
         self.keepalive = keepalive
         self.timeout = timeout
+        self.confirm_mode: ConfirmMode = confirm
         self.params: dict[str, str] = dict(params or {})
         self.last_accept_status: int | None = None
 
@@ -689,6 +699,8 @@ class StubPeer:
             query["keepalive"] = str(self.keepalive)
         if self.timeout is not None:
             query["timeout"] = str(self.timeout)
+        if self.confirm_mode != "manual":
+            query["confirm"] = self.confirm_mode
         return query
 
     async def open_wait(self) -> StubWaitResponse:
@@ -892,7 +904,7 @@ class ConnectStub:
         api_key: str | None = "stub-api-key",
     ) -> None:
         self.accept_window = accept_window
-        """Decision window ``E`` in seconds.
+        """Decision window ``E`` in seconds.  Also the freshness horizon.
 
         Offers advertise ``max(1, ceil(accept_window))``; the enforced session
         deadline is ``max(accept_window, expires_in) + accept_grace`` (see
@@ -1041,12 +1053,13 @@ class ConnectStub:
         *,
         keepalive: int = 0,
         timeout: int | None = None,
+        confirm: ConfirmMode = "manual",
         params: Mapping[str, str] | None = None,
     ) -> StubPeer:
         """Create a raw client-side peer for the *other* side of a handshake."""
         if role not in ("reader", "writer"):
             raise ValueError("role must be 'reader' or 'writer'")
-        return StubPeer(self, role, path, keepalive=keepalive, timeout=timeout, params=params)
+        return StubPeer(self, role, path, keepalive=keepalive, timeout=timeout, confirm=confirm, params=params)
 
     def queue_wait_action(self, action: WaitProblem | str) -> None:
         """Queue a one-shot wait fault for a later request."""
@@ -1161,6 +1174,9 @@ class ConnectStub:
             return self._accept_actions.popleft()
         action, self.accept_action = self.accept_action, None
         return action
+
+    def _is_fresh(self, waiter: _Waiter) -> bool:
+        return asyncio.get_running_loop().time() - waiter.registered_at <= self.accept_window
 
     # --------------------------------------------------------- HTTP responses
 
@@ -1315,6 +1331,7 @@ class ConnectStub:
             keepalive=effective_keepalive or 0.0,
             streamed=effective_keepalive is not None,
             timeout=effective_timeout,
+            confirm=parsed.confirm,  # type: ignore[arg-type]
             registered_at=asyncio.get_running_loop().time(),
             future=asyncio.get_running_loop().create_future(),
             drop_after_match=action == DROP_AFTER_MATCH,
@@ -1547,6 +1564,7 @@ class ConnectStub:
             expires_in=self.expires_in,
             peers={"reader": reader, "writer": writer},
             peer_states={"reader": "pending", "writer": "pending"},
+            offer_kinds={"reader": None, "writer": None},
             decisions={"reader": None, "writer": None},
         )
         for role, peer in session.peers.items():
@@ -1567,9 +1585,20 @@ class ConnectStub:
         if waiter.future.done():
             self._expire_session(session)
             return
-        session.peer_states[role] = "offered"
-        self.issue_offer(session, role)
-        self._arm_decision_deadline(session, role)
+        if waiter.confirm == "manual":
+            session.peer_states[role] = "offered"
+            session.offer_kinds[role] = "full"
+            self.issue_offer(session, role, liveness=False)
+            self._arm_decision_deadline(session, role)
+        elif self._is_fresh(waiter):
+            session.peer_states[role] = "implied"
+            session.decisions[role] = _Decision(kind="accept", implied=True)
+            self._advance(session)
+        else:
+            session.peer_states[role] = "offered"
+            session.offer_kinds[role] = "liveness"
+            self.issue_offer(session, role, liveness=True)
+            self._arm_decision_deadline(session, role)
 
     def _advance(self, session: _Session) -> None:
         """Start the next pending turn, or finalize when all turns are done."""
@@ -1579,6 +1608,29 @@ class ConnectStub:
             if session.peer_states.get(role) == "pending":
                 self._take_turn(session, role)
                 return
+        self._after_last_turn(session)
+
+    def _after_last_turn(self, session: _Session) -> None:
+        if session.state != "negotiating":
+            return
+        # Re-check every implied consent.  A slow manual counterpart can
+        # make an implied auto peer stale; it then needs a liveness-only offer
+        # and its implied consent no longer counts.
+        for role in ("reader", "writer"):
+            if session.peer_states.get(role) != "implied":
+                continue
+            waiter = session.peers[role]
+            if self._is_fresh(waiter):
+                continue
+            if waiter.future.done():
+                self._expire_session(session)
+                return
+            session.decisions[role] = None
+            session.peer_states[role] = "offered"
+            session.offer_kinds[role] = "liveness"
+            self.issue_offer(session, role, liveness=True)
+            self._arm_decision_deadline(session, role)
+
         self._maybe_dispatch(session)
 
     def _maybe_dispatch(self, session: _Session) -> None:
@@ -1593,8 +1645,12 @@ class ConnectStub:
 
     def _all_consents_complete(self, session: _Session) -> bool:
         for role in ("reader", "writer"):
-            if session.decisions.get(role) is None:
-                return False
+            state = session.peer_states.get(role)
+            if state == "implied" and self._is_fresh(session.peers[role]):
+                continue
+            if session.decisions.get(role) is not None:
+                continue
+            return False
         return True
 
     def _all_explicit_attached(self, session: _Session) -> bool:
@@ -1604,7 +1660,7 @@ class ConnectStub:
                 return False
             if decision.kind != "accept":
                 return False
-            if not decision.attached:
+            if not decision.implied and not decision.attached:
                 return False
         return True
 
@@ -1670,6 +1726,12 @@ class ConnectStub:
             waiter.session = None
             if waiter is exclude or waiter.future.done():
                 continue
+            decision = session.decisions.get(role)
+            if decision is not None and decision.answer is not None:
+                # A pending implied wait gets the stored terminal answer.
+                waiter.state = "expired"
+                waiter.future.set_result(decision.answer)
+                continue
             # A requeued peer keeps its age, timeout and params, and is
             # replaced if a newer same-role waiter already holds the room.
             self._place_in_waiting_room(waiter)
@@ -1722,10 +1784,10 @@ class ConnectStub:
         query = urllib.parse.urlencode({"access_token": token})
         return f"{self.connect_api_url}{session.stream}:{verb}?{query}"
 
-    def _build_offer(self, session: _Session, role: Role) -> dict[str, Any]:
+    def _build_offer(self, session: _Session, role: Role, *, liveness: bool) -> dict[str, Any]:
         other = session.other(role)
         peer = session.peers[other]
-        return {
+        offer: dict[str, Any] = {
             "status": 200,
             "state": "matched",
             "session": session.id,
@@ -1733,16 +1795,18 @@ class ConnectStub:
             "expires_in": session.expires_in,
             "peer": {"role": other, "params": dict(peer.params)},
             "accept": {"url": self._decision_url(session, role, "accept")},
-            "reject": {"url": self._decision_url(session, role, "reject")},
         }
+        if not liveness:
+            offer["reject"] = {"url": self._decision_url(session, role, "reject")}
+        return offer
 
-    def issue_offer(self, session: _Session, role: Role) -> None:
-        """Deliver an offer to *role*."""
+    def issue_offer(self, session: _Session, role: Role, *, liveness: bool) -> None:
+        """Deliver a full or liveness-only offer to *role*."""
         waiter = session.peers[role]
         if waiter.future.done():
             return
         waiter.state = "offered"
-        waiter.future.set_result(_WaitOutcome(self._build_offer(session, role), 200))
+        waiter.future.set_result(_WaitOutcome(self._build_offer(session, role, liveness=liveness), 200))
 
     def _transfer_allowed(self, session: _Session) -> bool:
         """A transfer needs every consent; an accept may veto it."""
@@ -1806,8 +1870,10 @@ class ConnectStub:
             session.transfer_expires_at = now + self.transfer_lifetime
         # Store every answer before releasing any held request.
         for role in ("reader", "writer"):
-            decision = session.decisions[role]
-            assert decision is not None
+            decision = session.decisions.get(role)
+            if decision is None:
+                decision = _Decision(kind="accept", implied=True)
+                session.decisions[role] = decision
             outcome = _WaitOutcome(
                 self._build_outcome(session, role),
                 200,
@@ -1932,6 +1998,8 @@ class ConnectStub:
             if self._all_consents_complete(session) and not self._all_explicit_attached(session):
                 self._deadline_session(session)
             return
+        if session.peer_states.get(role) == "implied":
+            return
         if any(decision is not None for decision in session.decisions.values()):
             self._deadline_session(session)
         else:
@@ -1964,7 +2032,14 @@ class ConnectStub:
             waiter.session = None
             if waiter.future.done():
                 continue
-            self._place_in_waiting_room(waiter)
+            decision = session.decisions.get(role)
+            if decision is not None and decision.answer is not None:
+                # An implied consent never received an offer: deliver its stored
+                # answer on the wait instead of leaving it open.
+                waiter.state = "expired"
+                waiter.future.set_result(decision.answer)
+            else:
+                self._place_in_waiting_room(waiter)
         self._schedule_retention(session)
         self._free_slot(session)
         self._try_match(session.stream)
@@ -2219,8 +2294,10 @@ class ConnectStub:
         role = state[1]
         record.session, record.role = session.id, role
 
+        liveness = session.offer_kinds.get(role) == "liveness"
         parsed = _ParsedDecision.parse(
             kind=verb,
+            liveness=liveness,
             raw_body=raw_body,
             content_type=request.headers.get("Content-Type"),
             body_cap=self.body_cap,
@@ -2448,7 +2525,7 @@ class _ParsedWait:
     role: Role | None = None
     keepalive: int | None = None
     timeout: int | None = None
-    confirm: str | None = None
+    confirm: ConfirmMode | None = None
     params: dict[str, str] = field(default_factory=dict)
     errors: list[dict[str, Any]] = field(default_factory=list)
     failure: _Failure | None = None
@@ -2496,10 +2573,10 @@ class _ParsedWait:
         confirm = query.get("confirm")
         if confirm is None:
             parsed.confirm = "manual"
-        elif confirm == "manual":
-            parsed.confirm = "manual"
+        elif confirm in ("manual", "auto"):
+            parsed.confirm = confirm  # type: ignore[assignment]
         else:
-            parsed.errors.append(_error(["query", "confirm"], "Input should be 'manual'", "literal_error"))
+            parsed.errors.append(_error(["query", "confirm"], "Input should be 'manual' or 'auto'", "literal_error"))
 
         if parsed.errors:
             parsed.failure = _Failure(422, "invalid-request", "Invalid wait query", parsed.errors)
@@ -2607,6 +2684,7 @@ class _ParsedDecision:
         cls,
         *,
         kind: Literal["accept", "reject"],
+        liveness: bool,
         raw_body: bytes,
         content_type: str | None,
         body_cap: int,
@@ -2654,6 +2732,15 @@ class _ParsedDecision:
                 "invalid-request",
                 "Invalid decision body",
                 [_error(["body"], "Input should be a JSON object", "dict_type")],
+            )
+            return parsed
+
+        if kind == "accept" and liveness:
+            parsed.failure = _Failure(
+                422,
+                "invalid-request",
+                "Invalid decision body",
+                [_error(["body"], "A liveness-only accept must have no body", "liveness_body")],
             )
             return parsed
 

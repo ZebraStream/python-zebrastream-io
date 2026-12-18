@@ -15,7 +15,7 @@ from zebrastream.io._exceptions import OfferLostError, PeerDeclinedTransferError
 
 pytestmark = pytest.mark.anyio
 
-_fakes = make_staged_fakes()
+_fakes = make_staged_fakes(auto=False)
 FakeOffer = _fakes.FakeOffer
 FakeConnector = _fakes.FakeConnector
 opened = _fakes.opened

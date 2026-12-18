@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also available as config tables and `ZEBRASTREAM_*` variables. Peers whose
   parameters are not accepted are rejected and the CLI keeps waiting within
   `connect_timeout`.
+- `auto_confirm=True` (CLI: `--auto-confirm`) skips the decision round trip for
+  `Connector.wait()`, `open_reader()` / `open_writer()` and the synchronous
+  `open()`, `open_cached()`, `Reader` and `Writer`. It cannot be combined with
+  `decide`; the CLI exits 2 when accept rules, replies or
+  `--reject-unknown-params` are configured.
 
 ### Changed
 

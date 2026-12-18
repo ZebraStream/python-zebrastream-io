@@ -132,7 +132,7 @@ with zsfile.open(mode="wb", stream_path="/my-stream", access_token=token,
 Peer-supplied values are untrusted text: validate them and never treat them as
 markup, paths or commands. See
 [Params and decisions](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/params-and-decisions.md)
-for the `decide` contract and validation guidance.
+for the `decide` contract, `auto_confirm` and validation guidance.
 
 ### End-to-End Encryption
 
@@ -224,8 +224,8 @@ async def consume():
             print(data.decode(), end="")
 ```
 
-Params, replies, `decide` and the staged `Connector` / `Offer` / `Outcome` API
-are covered in
+Params, replies, `decide`, the staged `Connector` / `Offer` / `Outcome` API and
+`auto_confirm` are covered in
 [Params and decisions](https://github.com/ZebraStream/python-zebrastream-io/blob/main/docs/params-and-decisions.md).
 
 ### Command-Line Interface

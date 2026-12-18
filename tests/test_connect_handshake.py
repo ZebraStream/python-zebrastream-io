@@ -4,7 +4,8 @@
 These drive the staged ``Connector`` / ``Offer`` API against the real in-process
 :mod:`tests.connect_stub` (and, for the fault shapes the stub cannot inject,
 a tiny raw aiohttp server).  They cover both roles and both arrival orders, the
-transfer veto, rejection on both the held accept and the wait path, decision
+transfer veto, rejection on both the held accept and the wait path,
+auto-confirm (outcome on the wait and a stale liveness-only offer), decision
 abandonment with a fresh wait, the connect-timeout/cancellation boundaries,
 ``params`` propagation and secret hygiene.
 
@@ -37,7 +38,7 @@ from tests._raw_connect import (
 )
 from tests.connect_stub import ConnectStub
 from zebrastream.io import _core as core
-from zebrastream.io._core import Connector, ConnectSession
+from zebrastream.io._core import Connector, ConnectSession, Outcome
 from zebrastream.io._exceptions import (
     ConnectionFailedError,
     ConnectionTimeoutError,
@@ -69,10 +70,13 @@ async def _handshake(
     *,
     keepalive_interval: int | None = 0,
     params: Mapping[str, str] | None = None,
+    auto_confirm: bool = False,
     losses: list[OfferLostError] | None = None,
 ) -> ConnectSession:
     """Staged handshake: wait, accept, re-wait on a lost offer (the old ``_connect`` loop).
 
+    ``auto_confirm=True`` uses ``Connector.wait(auto_confirm=True)``: an outcome on
+    the wait is returned as is, a (liveness-only) offer gets a bare accept.
     ``losses`` collects every abandoned offer.
     """
     connector = Connector(
@@ -85,14 +89,28 @@ async def _handshake(
         params=params,
     )
     while True:
-        offer = await connector.wait()
-        try:
-            async with offer:
-                outcome = await offer.accept()
-        except OfferLostError as exc:
-            if losses is not None:
-                losses.append(exc)
-            continue
+        if auto_confirm:
+            answer = await connector.wait(auto_confirm=True)
+            if isinstance(answer, Outcome):
+                outcome = answer
+            else:
+                offer = answer
+                try:
+                    async with offer:
+                        outcome = await offer.accept()
+                except OfferLostError as exc:
+                    if losses is not None:
+                        losses.append(exc)
+                    continue
+        else:
+            offer = await connector.wait()
+            try:
+                async with offer:
+                    outcome = await offer.accept()
+            except OfferLostError as exc:
+                if losses is not None:
+                    losses.append(exc)
+                continue
         if outcome.transfer is None:
             raise PeerDeclinedTransferError(
                 session_id=outcome.session,
@@ -144,6 +162,7 @@ async def test_both_roles_and_arrival_orders(
             other_role(client_role),
             PATH,
             keepalive=0,
+            confirm="manual",
             params={"proto": "job/2"},
         )
         if client_first:
@@ -193,7 +212,7 @@ async def test_params_are_visible_to_the_counterpart() -> None:
             params={"proto": "job/1"},
         )
         await until(lambda: len(stub.wait_requests) >= 1)
-        writer = stub.peer("writer", PATH, params={"proto": "job/2"})
+        writer = stub.peer("writer", PATH, params={"proto": "job/2"}, confirm="manual")
         writer_task = asyncio.create_task(writer.wait())
         writer_offer = await asyncio.wait_for(writer_task, 3)
 
@@ -209,7 +228,7 @@ async def test_params_are_visible_to_the_counterpart() -> None:
 @pytest.mark.parametrize("client_role", ["reader", "writer"])
 async def test_t2_wait_is_silent_until_t1_decides(client_role: str) -> None:
     async with ConnectStub(accept_window=5.0) as stub:
-        peer = stub.peer(other_role(client_role), PATH, params={"p": "1"})
+        peer = stub.peer(other_role(client_role), PATH, confirm="manual", params={"p": "1"})
         peer_task = asyncio.create_task(peer.wait())
         await until(lambda: len(stub.wait_requests) >= 1)
 
@@ -233,7 +252,7 @@ async def test_held_accept_is_silent_past_e_through_staged_accept(client_role: s
         client = _connect_task(stub, client_role, connect_timeout=5)
         await until(lambda: len(stub.wait_requests) >= 1)
 
-        peer = stub.peer(other_role(client_role), PATH)
+        peer = stub.peer(other_role(client_role), PATH, confirm="manual")
         peer_task = asyncio.create_task(peer.wait())
         await until(lambda: len(stub.accept_requests) >= 1)
 
@@ -259,7 +278,7 @@ async def test_counterpart_reject_carries_peer_fields(client_first: bool) -> Non
         if client_first:
             client = _connect_task(stub, "reader", connect_timeout=5)
             await until(lambda: len(stub.wait_requests) >= 1)
-            writer = stub.peer("writer", PATH, params={"proto": "job/2"})
+            writer = stub.peer("writer", PATH, params={"proto": "job/2"}, confirm="manual")
             writer_task = asyncio.create_task(writer.wait())
             writer_offer = await asyncio.wait_for(writer_task, 3)
             reject = asyncio.create_task(
@@ -274,7 +293,7 @@ async def test_counterpart_reject_carries_peer_fields(client_first: bool) -> Non
                 await asyncio.wait_for(client, 3)
             assert await asyncio.wait_for(reject, 3) == 204
         else:
-            writer = stub.peer("writer", PATH, params={"proto": "job/2"})
+            writer = stub.peer("writer", PATH, params={"proto": "job/2"}, confirm="manual")
             writer_task = asyncio.create_task(writer.wait())
             await until(lambda: len(stub.wait_requests) >= 1)
             client = _connect_task(stub, "reader", connect_timeout=5)
@@ -301,6 +320,68 @@ async def test_counterpart_reject_carries_peer_fields(client_first: bool) -> Non
     assert error.retry_after == 7
     assert "busy" in str(error)
     assert "retry after 7 s" in str(error)
+
+
+# ---------------------------------------------------------------------------
+# auto-confirm
+# ---------------------------------------------------------------------------
+
+
+async def test_auto_fresh_outcome_arrives_on_the_wait() -> None:
+    async with ConnectStub(accept_window=5.0) as stub:
+        client = _connect_task(
+            stub,
+            "reader",
+            connect_timeout=5,
+            auto_confirm=True,
+            params={"proto": "job/1"},
+        )
+        await until(lambda: len(stub.wait_requests) >= 1)
+        writer = stub.peer(
+            "writer",
+            PATH,
+            confirm="auto",
+            params={"proto": "job/2"},
+        )
+        writer_task = asyncio.create_task(writer.wait())
+        session = await asyncio.wait_for(client, 3)
+        writer_outcome = await asyncio.wait_for(writer_task, 3)
+
+    assert session.session_id
+    assert session.token
+    assert session.peer_params == {"proto": "job/2"}
+    # Both auto peers were fresh: no decision request was sent at all.
+    assert stub.decision_request_count == 0
+    assert writer_outcome["state"] == "dispatched"
+
+
+async def test_stale_auto_peer_answers_liveness_offer_with_bare_accept() -> None:
+    async with ConnectStub(accept_window=1.0, keepalive_min=0.05) as stub:
+        client = _connect_task(
+            stub,
+            "reader",
+            keepalive_interval=30,
+            connect_timeout=5,
+            auto_confirm=True,
+        )
+        await until(lambda: len(stub.wait_requests) >= 1)
+        await asyncio.sleep(1.1)  # age the auto wait past E
+        writer = stub.peer("writer", PATH, keepalive=0, confirm="manual")
+        writer_task = asyncio.create_task(writer.wait())
+        writer_offer = await asyncio.wait_for(writer_task, 3)
+        writer_accept = asyncio.create_task(writer.accept(writer_offer))
+        session = await asyncio.wait_for(client, 3)
+        await asyncio.wait_for(writer_accept, 3)
+
+    assert session.session_id
+    assert session.token
+    client_decisions = [record for record in stub.decision_requests if record.role == "reader"]
+    assert len(client_decisions) == 1
+    record = client_decisions[0]
+    assert record.kind == "accept"
+    assert record.body == b""
+    assert record.content_type is None
+    assert "authorization" not in record.headers
 
 
 # ---------------------------------------------------------------------------
@@ -344,6 +425,7 @@ async def test_decision_abandon_starts_a_fresh_wait(
             connect_timeout=10,
             connect_api_url=base,
             keepalive_interval=0,
+            auto_confirm=False,
             losses=losses,
         )
 
@@ -386,6 +468,7 @@ async def test_a_healthy_wait_resets_the_session_loss_counter(
             connect_timeout=10,
             connect_api_url=base,
             keepalive_interval=0,
+            auto_confirm=False,
         )
 
     # Without the reset the second loss would have hit MAX_SESSION_LOSSES=2.
@@ -454,7 +537,7 @@ async def test_connect_timeout_does_not_cancel_a_held_decision() -> None:
     async with ConnectStub(accept_window=10.0) as stub:
         client = _connect_task(stub, "reader", connect_timeout=1)
         await until(lambda: len(stub.wait_requests) >= 1)
-        writer = stub.peer("writer", PATH, keepalive=0)
+        writer = stub.peer("writer", PATH, keepalive=0, confirm="manual")
         writer_task = asyncio.create_task(writer.wait())
         writer_offer = await asyncio.wait_for(writer_task, 3)
         await until(lambda: len(stub.accept_requests) >= 1)
@@ -493,7 +576,7 @@ async def test_offer_after_deadline_is_not_decided(
         client = _connect_task(stub, "reader", connect_timeout=0.2)
         await until(lambda: len(stub.wait_requests) >= 1)
         await asyncio.sleep(0.4)  # the deadline plus the slack has passed
-        writer = stub.peer("writer", PATH, keepalive=0)
+        writer = stub.peer("writer", PATH, keepalive=0, confirm="manual")
         writer_task = asyncio.create_task(writer.wait())
 
         with pytest.raises(ConnectionTimeoutError) as excinfo:
@@ -513,7 +596,7 @@ async def test_no_authorization_on_decisions_and_key_not_in_urls() -> None:
     async with ConnectStub(accept_window=5.0) as stub:
         client = _connect_task(stub, "reader", connect_timeout=5)
         await until(lambda: len(stub.wait_requests) >= 1)
-        writer = stub.peer("writer", PATH, keepalive=0)
+        writer = stub.peer("writer", PATH, keepalive=0, confirm="manual")
         writer_task = asyncio.create_task(writer.wait())
         writer_offer = await asyncio.wait_for(writer_task, 3)
         writer_accept = asyncio.create_task(writer.accept(writer_offer))

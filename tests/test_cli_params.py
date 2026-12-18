@@ -7,6 +7,7 @@ the in-process :class:`ConnectStub`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -168,13 +169,14 @@ def test_help_lists_param_options_and_warning(mode: str) -> None:
     result = CliRunner().invoke(cli.app, [mode, "--help"])
     assert result.exit_code == 0
     output = " ".join(result.output.replace("│", " ").split())
-    for option in ("--param", "--accept-param", "--reply", "--reject-unknown-params"):
+    for option in ("--param", "--accept-param", "--reply", "--reject-unknown-params", "--auto-confirm"):
         assert option in output
     assert "sh -c" in output
     assert "regex alone" in output
     assert "KEY=VALUE" in output
     assert "KEY=REGEX" in output
     assert "KEY=TEMPLATE" in output
+    assert "manual round trip" in output
     assert "cat -- '${table}.csv'" in output
     assert "-- -- cat" not in output
 
@@ -842,12 +844,14 @@ def _yaml_bool(value: bool | int) -> str:
     return str(value)
 
 
-def _config_text(*, reject_unknown: bool | int | None = None) -> str:
+def _config_text(*, auto_confirm: bool | int | None = None, reject_unknown: bool | int | None = None) -> str:
     lines = [
         "mode: read",
         f"stream_path: {PATH}",
         f"access_token: {API_KEY}",
     ]
+    if auto_confirm is not None:
+        lines.append(f"auto_confirm: {_yaml_bool(auto_confirm)}")
     if reject_unknown is not None:
         lines.append(f"reject_unknown_params: {_yaml_bool(reject_unknown)}")
     return "\n".join(lines) + "\n"
@@ -855,6 +859,20 @@ def _config_text(*, reject_unknown: bool | int | None = None) -> str:
 
 def test_boolean_flags_support_cli_env_and_config_precedence() -> None:
     base = ["read", "-s", PATH, "-a", API_KEY]
+
+    # auto_confirm: config file, env, and CLI; env overrides config.
+    kwargs = _read_open_kwargs(base, config_text=_config_text(auto_confirm=True))
+    assert kwargs.get("auto_confirm") is True and "decide" not in kwargs
+    kwargs = _read_open_kwargs(base, config_text=_config_text(auto_confirm=False))
+    assert "auto_confirm" not in kwargs
+    kwargs = _read_open_kwargs(base, env={"ZEBRASTREAM_AUTO_CONFIRM": "true"})
+    assert kwargs.get("auto_confirm") is True
+    kwargs = _read_open_kwargs(
+        base, config_text=_config_text(auto_confirm=True), env={"ZEBRASTREAM_AUTO_CONFIRM": "false"}
+    )
+    assert "auto_confirm" not in kwargs
+    kwargs = _read_open_kwargs([*base, "--auto-confirm"], config_text=_config_text(auto_confirm=False))
+    assert kwargs.get("auto_confirm") is True
 
     # reject_unknown_params: config file, env, and CLI; env overrides config.
     kwargs = _read_open_kwargs(base, config_text=_config_text(reject_unknown=True))
@@ -872,13 +890,21 @@ def test_boolean_flags_support_cli_env_and_config_precedence() -> None:
     kwargs = _read_open_kwargs([*base, "--reject-unknown-params"], config_text=_config_text(reject_unknown=False))
     assert callable(kwargs["decide"])
 
-    # int 1/0 from env and config are accepted.
+    # int 1/0 from env and config are accepted for both flags.
+    kwargs = _read_open_kwargs(base, env={"ZEBRASTREAM_AUTO_CONFIRM": "1"})
+    assert kwargs.get("auto_confirm") is True
+    kwargs = _read_open_kwargs(base, env={"ZEBRASTREAM_AUTO_CONFIRM": "0"})
+    assert "auto_confirm" not in kwargs
+    kwargs = _read_open_kwargs(base, config_text=_config_text(auto_confirm=1))
+    assert kwargs.get("auto_confirm") is True
     kwargs = _read_open_kwargs(base, env={"ZEBRASTREAM_REJECT_UNKNOWN_PARAMS": "1"})
     assert callable(kwargs["decide"])
     kwargs = _read_open_kwargs(base, env={"ZEBRASTREAM_REJECT_UNKNOWN_PARAMS": "0"})
     assert "decide" not in kwargs
     kwargs = _read_open_kwargs(base, config_text=_config_text(reject_unknown=1))
     assert callable(kwargs["decide"])
+    kwargs = _read_open_kwargs(base, config_text=_config_text(auto_confirm=1), env={"ZEBRASTREAM_AUTO_CONFIRM": "0"})
+    assert "auto_confirm" not in kwargs
 
 
 def test_non_boolean_flag_config_value_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
@@ -890,7 +916,7 @@ def test_non_boolean_flag_config_value_exits_2(capsys: pytest.CaptureFixture[str
             f.write(f"stream_path: {PATH}\n")
             f.write(f"access_token: {API_KEY}\n")
             f.write(f"connect_url: {stub.connect_api_url}\n")
-            f.write("reject_unknown_params: maybe\n")
+            f.write("auto_confirm: maybe\n")
             config_file = f.name
         try:
             code = _run_in_process(["--config-file", config_file, "read"])
@@ -908,7 +934,7 @@ def test_other_int_flag_config_value_exits_2(capsys: pytest.CaptureFixture[str])
         f.write("mode: read\n")
         f.write(f"stream_path: {PATH}\n")
         f.write(f"access_token: {API_KEY}\n")
-        f.write("reject_unknown_params: 2\n")
+        f.write("auto_confirm: 2\n")
         config_file = f.name
     try:
         code = _run_in_process(["--config-file", config_file, "read"])
@@ -918,6 +944,181 @@ def test_other_int_flag_config_value_exits_2(capsys: pytest.CaptureFixture[str])
     assert code == cli.EXIT_USAGE_ERROR
     assert "must be a boolean" in captured.err
     assert "true/false, yes/no, on/off, 1/0" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("mode", "args", "env", "config_table"),
+    [
+        ("read", ["--auto-confirm", "--accept-param", "table=^[a-z]+$"], {}, None),
+        ("write", ["--auto-confirm", "--reply", "status=ok"], {}, None),
+        ("read", ["--auto-confirm"], {"ZEBRASTREAM_ACCEPT_PARAMS__TABLE": "^[a-z]+$"}, None),
+        ("write", ["--auto-confirm"], {"ZEBRASTREAM_REPLY__STATUS": "ok"}, None),
+        ("read", ["--auto-confirm"], {}, "accept_params:\n  table: '^[a-z]+$'\n"),
+        ("write", ["--auto-confirm"], {}, "reply:\n  status: ok\n"),
+        ("read", ["--auto-confirm", "--reject-unknown-params"], {}, None),
+        ("read", ["--auto-confirm"], {}, "reject_unknown_params: true\n"),
+        ("read", ["--auto-confirm"], {"ZEBRASTREAM_REJECT_UNKNOWN_PARAMS": "true"}, None),
+        ("read", ["--accept-param", "table=^[a-z]+$"], {"ZEBRASTREAM_AUTO_CONFIRM": "true"}, None),
+        ("write", ["--reply", "status=ok"], {"ZEBRASTREAM_AUTO_CONFIRM": "true"}, None),
+    ],
+    ids=[
+        "cli-accept-param",
+        "cli-reply",
+        "env-accept-param",
+        "env-reply",
+        "config-accept-param",
+        "config-reply",
+        "strict-conflict",
+        "config-strict-conflict",
+        "env-strict-conflict",
+        "env-auto-with-cli-accept",
+        "env-auto-with-cli-reply",
+    ],
+)
+def test_auto_confirm_conflicts_exit_2_before_any_wait(
+    mode: str,
+    args: list[str],
+    env: dict[str, str],
+    config_table: str | None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with StubThread(timeout=20.0) as stub_thread:
+        stub = stub_thread.stub
+        assert stub is not None
+        config_file: str | None = None
+        try:
+            if config_table is not None:
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+                    f.write(f"mode: {mode}\n")
+                    f.write(f"stream_path: {PATH}\n")
+                    f.write(f"access_token: {API_KEY}\n")
+                    f.write(f"connect_url: {stub.connect_api_url}\n")
+                    f.write(config_table)
+                    config_file = f.name
+                argv = ["--config-file", config_file, mode, *args]
+            else:
+                argv = [mode, *_stream_args(stub), *args]
+            with patch.dict(os.environ, env):
+                code = _run_in_process(argv)
+            captured = capsys.readouterr()
+            assert code == cli.EXIT_USAGE_ERROR
+            combined = captured.out + captured.err
+            assert "manual round trip" in combined
+            assert "command line, environment or config file" in combined
+            assert stub.wait_requests == []
+        finally:
+            if config_file is not None:
+                Path(config_file).unlink(missing_ok=True)
+
+
+def test_auto_read_end_to_end_with_params() -> None:
+    with StubThread(timeout=20.0, accept_window=5.0) as stub_thread:
+        stub = stub_thread.stub
+        assert stub is not None
+        proc = _cli_process(
+            [
+                *_global_args(),
+                "read",
+                *_stream_args(stub),
+                "--auto-confirm",
+                "--param",
+                "who=reader",
+            ]
+        )
+        try:
+            assert wait_until(lambda: len(stub.wait_requests) >= 1, timeout=20.0)
+            writer_thread, writer = _start_writer(stub, params={"who": "writer"}, payload=b"auto-data")
+            stdout, stderr = proc.communicate(timeout=30)
+            writer_thread.join(20)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        assert proc.returncode == 0, stderr.decode()
+        assert stdout == b"auto-data"
+        assert writer["status"] == "ok", writer
+        assert writer["offers"] == [{"who": "reader"}]
+        cli_waits = [r for r in stub.wait_requests if r.role == "reader"]
+        assert cli_waits and all(r.confirm == "auto" for r in cli_waits)
+        assert [r for r in stub.decision_requests if r.role == "reader"] == []
+        text = stderr.decode()
+        assert "peer param who=writer" in text
+
+
+def test_auto_write_end_to_end_with_params() -> None:
+    with StubThread(timeout=20.0, accept_window=5.0) as stub_thread:
+        stub = stub_thread.stub
+        assert stub is not None
+        proc = _cli_process(
+            [
+                *_global_args(),
+                "write",
+                *_stream_args(stub),
+                "--auto-confirm",
+                "--param",
+                "who=writer",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys;sys.stdout.write('auto-write-data')",
+            ]
+        )
+        try:
+            assert wait_until(lambda: len(stub.wait_requests) >= 1, timeout=20.0)
+            reader_thread, reader = _start_reader(stub, params={"who": "reader"})
+            stdout, stderr = proc.communicate(timeout=30)
+            reader_thread.join(20)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        assert proc.returncode == 0, stderr.decode()
+        assert stdout == b""
+        assert reader["status"] == "ok", reader
+        assert reader["data"] == b"auto-write-data"
+        assert reader["offers"] == [{"who": "writer"}]
+        cli_waits = [r for r in stub.wait_requests if r.role == "writer"]
+        assert cli_waits and all(r.confirm == "auto" for r in cli_waits)
+        assert [r for r in stub.decision_requests if r.role == "writer"] == []
+        assert "peer param who=reader" in stderr.decode()
+
+
+def test_auto_veto_maps_to_generic_exit_code() -> None:
+    with StubThread(timeout=20.0, accept_window=5.0) as stub_thread:
+        stub = stub_thread.stub
+        assert stub is not None
+        proc = _cli_process(
+            [
+                *_global_args(),
+                "read",
+                *_stream_args(stub),
+                "--auto-confirm",
+                "--param",
+                "who=reader",
+            ]
+        )
+        try:
+            assert wait_until(lambda: len(stub.wait_requests) >= 1, timeout=20.0)
+            assert stub_thread.loop is not None
+
+            async def veto() -> None:
+                peer = stub.peer("writer", PATH, params={"who": "manual"})
+                offer = await peer.wait()
+                await peer.accept(offer, reply={"veto": "yes"}, transfer=False)
+
+            future = asyncio.run_coroutine_threadsafe(veto(), stub_thread.loop)
+            future.result(20)
+            stdout, stderr = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        assert proc.returncode == cli.EXIT_GENERIC_ERROR, stderr.decode()
+        assert stdout == b""
+        assert "The peer declined the data transfer" in stderr.decode()
 
 
 def test_plain_read_logs_accepted_peer_maps_at_info() -> None:
@@ -1031,6 +1232,40 @@ def test_config_command_escape_renders_literal_dollars_brace() -> None:
         assert proc.returncode == 0, stderr.decode()
         assert stdout == b'["${HOME}"]\n'
         assert writer["status"] == "ok", writer
+
+
+def test_auto_confirm_with_undeclared_placeholder_in_command_exits_2_before_any_wait(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with StubThread(timeout=20.0) as stub_thread:
+        stub = stub_thread.stub
+        assert stub is not None
+        code = _run_in_process(["read", *_stream_args(stub), "--auto-confirm", "--", "cat", "${HOME}"])
+        captured = capsys.readouterr()
+
+        assert code == cli.EXIT_USAGE_ERROR
+        assert "undeclared" in (captured.out + captured.err).lower()
+        assert stub.wait_requests == []
+
+
+def test_auto_confirm_timeout_without_peer_exits_4() -> None:
+    with StubThread(timeout=20.0, accept_window=5.0) as stub_thread:
+        stub = stub_thread.stub
+        assert stub is not None
+        proc = _cli_process([*_global_args(), "read", *_stream_args(stub, "-t", "1"), "--auto-confirm"])
+        try:
+            stdout, stderr = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        assert proc.returncode == cli.EXIT_CONNECT_TIMEOUT, stderr.decode()
+        assert stdout == b""
+        assert "Read failed:" in stderr.decode()
+        cli_waits = [r for r in stub.wait_requests if r.role == "reader"]
+        assert cli_waits and all(r.confirm == "auto" for r in cli_waits)
+        assert [r for r in stub.decision_requests if r.role == "reader"] == []
 
 
 def test_command_only_run_has_no_decide_and_expands_escape() -> None:

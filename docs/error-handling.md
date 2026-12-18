@@ -6,8 +6,8 @@ synchronous file-like interface (`zebrastream.io.file.open`, `open_cached`,
 subclasses, keeps the original SDK exception in `__cause__`, and prefixes the
 message with the operation (for example `open failed: ...` or `read failed:
 ...`). Invalid local arguments (mode, path shape, keepalive interval) raise
-`ValueError` before any network call and are not translated. For `params` and
-`decide`, including their validation errors, see
+`ValueError` before any network call and are not translated. For `params`,
+`decide` and `auto_confirm`, including their validation errors, see
 [Params, replies and decisions](params-and-decisions.md).
 
 ## Failure mapping in the synchronous facade

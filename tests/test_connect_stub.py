@@ -5,7 +5,7 @@ Everything here drives the stub through its raw :meth:`ConnectStub.fetch` /
 :meth:`ConnectStub.peer` helpers (no client code from ``src``).  The first
 half covers the wait side (routing, query and body validation, auth, offers);
 the second half covers the decision side (held/detached accepts, rejects,
-transfer veto and the fault hooks).
+transfer veto, ``confirm=auto`` and the fault hooks).
 """
 
 from __future__ import annotations
@@ -243,7 +243,7 @@ async def test_removed_wait_members_are_422_and_confirm_is_accepted() -> None:
             assert response.status == 422, member
             assert any(error["loc"] == ["query", member] for error in _body(response)["errors"]), member
 
-        ok = await stub.fetch("POST", WAIT_PATH, query={"mode": "read", "confirm": "manual", "timeout": "0"})
+        ok = await stub.fetch("POST", WAIT_PATH, query={"mode": "read", "confirm": "auto", "timeout": "0"})
         assert ok.status == 200
         assert _body(ok)["state"] == "expired"
 
@@ -754,6 +754,31 @@ async def test_validation_failure_never_registers_a_wait() -> None:
 
 
 # ---------------------------------------------------------------------------
+# confirm=auto freshness on the wait side
+# ---------------------------------------------------------------------------
+
+
+async def test_auto_fresh_first_leaves_second_manual_offered() -> None:
+    async with ConnectStub(accept_window=5.0) as stub:
+        reader = stub.peer("reader", PATH, confirm="auto", params={"r": "1"})
+        writer = stub.peer("writer", PATH, confirm="manual", params={"w": "2"})
+        reader_task = asyncio.create_task(reader.wait())
+        await until(lambda: len(stub.wait_requests) >= 1, timeout=2.0)
+        writer_task = asyncio.create_task(writer.wait())
+
+        offer = await asyncio.wait_for(writer_task, 3)
+        assert offer["state"] == "matched"
+        assert offer["role"] == "writer"
+        assert offer["peer"]["params"] == {"r": "1"}
+        assert "reject" in offer
+
+        # The implied first peer's wait stays open for the outcome.
+        await asyncio.sleep(0.05)
+        assert not reader_task.done()
+        await cancel(reader_task)
+
+
+# ---------------------------------------------------------------------------
 # Decision side: T1/T2 flow, held, detached and reattached requests
 # ---------------------------------------------------------------------------
 
@@ -981,6 +1006,76 @@ async def test_reject_response_headers_are_set() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Fast track, liveness and re-check
+# ---------------------------------------------------------------------------
+
+
+async def test_stale_auto_peer_gets_liveness_offer_and_bare_accept() -> None:
+    async with ConnectStub(accept_window=0.2) as stub:
+        reader = stub.peer("reader", PATH, confirm="auto", params={"r": "1"})
+        reader_task = asyncio.create_task(reader.wait())
+        await until(lambda: len(stub.wait_requests) >= 1, timeout=2.0)
+        await asyncio.sleep(0.3)  # the reader wait is now stale
+        writer = stub.peer("writer", PATH, confirm="auto", params={"w": "2"})
+        writer_task = asyncio.create_task(writer.wait())
+
+        offer = await asyncio.wait_for(reader_task, 3)
+        assert offer["state"] == "matched"
+        assert "reject" not in offer
+
+        reader_outcome = await reader.accept(offer, bodyless=True)
+        writer_outcome = await asyncio.wait_for(writer_task, 3)
+        assert reader_outcome["state"] == "dispatched"
+        assert writer_outcome["state"] == "dispatched"
+        assert reader_outcome["peer"]["params"] == {"w": "2"}
+        assert reader_outcome["peer"]["reply"] == {}
+
+
+async def test_liveness_accept_with_empty_object_is_422_and_not_consumed() -> None:
+    async with ConnectStub(accept_window=0.2) as stub:
+        reader = stub.peer("reader", PATH, confirm="auto")
+        reader_task = asyncio.create_task(reader.wait())
+        await until(lambda: len(stub.wait_requests) >= 1, timeout=2.0)
+        await asyncio.sleep(0.3)
+        writer = stub.peer("writer", PATH, confirm="auto")
+        writer_task = asyncio.create_task(writer.wait())
+        offer = await asyncio.wait_for(reader_task, 3)
+
+        bad = await reader.accept_response(offer, bodyless=False)
+        assert bad.status == 422
+        assert _body(bad)["type"].endswith("invalid-request")
+
+        outcome = await reader.accept(offer, bodyless=True)
+        assert outcome["state"] == "dispatched"
+        await asyncio.wait_for(writer_task, 3)
+
+
+async def test_implied_auto_peer_is_rechecked_after_the_last_turn() -> None:
+    async with ConnectStub(accept_window=0.3, accept_grace=0.3) as stub:
+        reader = stub.peer("reader", PATH, confirm="auto", params={"r": "1"})
+        writer = stub.peer("writer", PATH, confirm="manual", params={"w": "2"})
+        reader_task = asyncio.create_task(reader.wait())
+        await until(lambda: len(stub.wait_requests) >= 1, timeout=2.0)
+        writer_task = asyncio.create_task(writer.wait())
+
+        writer_offer = await asyncio.wait_for(writer_task, 3)
+        assert writer_offer["state"] == "matched"
+        await asyncio.sleep(0.35)  # the implied reader is now stale, T2 is still in its grace
+
+        writer_accept = asyncio.create_task(writer.accept(writer_offer, reply={"w": "2"}))
+        await until(lambda: len(stub.accept_requests) >= 1, timeout=2.0)
+        reader_offer = await asyncio.wait_for(reader_task, 3)
+        assert "reject" not in reader_offer, "the stale implied peer needs a liveness-only offer"
+        assert reader_offer["peer"]["params"] == {"w": "2"}
+
+        reader_outcome = await reader.accept(reader_offer, bodyless=True)
+        writer_outcome = await asyncio.wait_for(writer_accept, 3)
+        assert reader_outcome["state"] == "dispatched"
+        assert writer_outcome["state"] == "dispatched"
+        assert reader_outcome["peer"]["reply"] == {"w": "2"}
+
+
+# ---------------------------------------------------------------------------
 # Decision validation: failures never consume the decision
 # ---------------------------------------------------------------------------
 
@@ -1067,6 +1162,25 @@ async def test_attached_held_accept_gets_peer_timeout_at_the_deadline() -> None:
         late = await writer.accept(second_offer)
         assert late["status"] == 410
         assert late["type"].endswith("session-gone")
+
+
+async def test_implied_first_peer_gets_a_terminal_answer_on_its_wait() -> None:
+    async with ConnectStub(accept_window=1.0) as stub:
+        reader = stub.peer("reader", PATH, confirm="auto")
+        writer = stub.peer("writer", PATH, confirm="manual")
+        reader_task = asyncio.create_task(reader.wait())
+        await until(lambda: len(stub.wait_requests) >= 1, timeout=2.0)
+        writer_task = asyncio.create_task(writer.wait())
+
+        writer_offer = await asyncio.wait_for(writer_task, 3)
+        # The implied reader never receives an offer; at the deadline its wait is
+        # answered with the terminal problem instead of staying open forever.
+        outcome = await asyncio.wait_for(reader_task, 3)
+        assert outcome["status"] == 404
+        assert outcome["type"].endswith("peer-timeout")
+
+        late = await writer.accept(writer_offer)
+        assert late["status"] == 410
 
 
 async def test_detached_held_accept_gets_session_gone_on_next_repeat() -> None:
@@ -1367,7 +1481,7 @@ async def test_detached_accept_gets_the_stored_rejection_on_its_next_repeat() ->
         await cancel(held)
         await until(lambda: stub.decision_requests[-1].outcome == "detached", timeout=2.0)
 
-        # A reject needs no decision from the detached peer.
+        # A reject needs no liveness from the detached peer.
         assert await writer.reject(second_offer, "gone", retry_after=3) == 204
         repeat = await reader.accept(offer, reply={"r": "1"})
         assert repeat["status"] == 404

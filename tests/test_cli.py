@@ -1453,7 +1453,7 @@ def test_write_and_read_emit_the_same_setup_log_lines(
 def test_config_boolean_error_precedes_param_validation(
     mode: str, capsys: pytest.CaptureFixture[str], tmp_path: Any
 ) -> None:
-    config_file = _write_mode_config(tmp_path / f"{mode}.yaml", mode, "reject_unknown_params: maybe\n")
+    config_file = _write_mode_config(tmp_path / f"{mode}.yaml", mode, "auto_confirm: maybe\n")
     code = _invoke_cli(["--config-file", config_file, mode, "--param", "table"])
     captured = capsys.readouterr()
 
@@ -1570,31 +1570,36 @@ def _run_stream_error_handler(exc, label, policy):
     return exc_info.value.code, stream.getvalue()
 
 
-def test_open_kwargs_adds_params_and_decide():
+def test_open_kwargs_adds_params_decide_and_auto_confirm():
     """_open_kwargs adds only the requested param arguments and copies kwargs."""
     from zebrastream.io import cli
 
     base = {"stream_path": "/s", "access_token": "tok"}
     policy = cli.ParamPolicy(accept={"v": r"[a-z]+"})
 
-    plain = cli._open_kwargs(base, None)
+    plain = cli._open_kwargs(base, None, False)
     assert plain == base
     assert plain is not base
 
-    params_only = cli._open_kwargs(base, cli._ParamSetup(params={"v": "x"}, policy=None, use_decide=False))
+    params_only = cli._open_kwargs(base, cli._ParamSetup(params={"v": "x"}, policy=None, use_decide=False), False)
     assert params_only == {**base, "params": {"v": "x"}}
 
-    no_decide = cli._open_kwargs(base, cli._ParamSetup(params={}, policy=policy, use_decide=False))
+    no_decide = cli._open_kwargs(base, cli._ParamSetup(params={}, policy=policy, use_decide=False), False)
     assert no_decide == base
 
-    decided = cli._open_kwargs(base, cli._ParamSetup(params={}, policy=policy, use_decide=True))
+    decided = cli._open_kwargs(base, cli._ParamSetup(params={}, policy=policy, use_decide=True), False)
     assert decided.keys() == {*base, "decide"}
     assert callable(decided["decide"])
     assert "params" not in decided
+    assert "auto_confirm" not in decided
 
-    combined = cli._open_kwargs(base, cli._ParamSetup(params={"v": "x"}, policy=policy, use_decide=True))
+    auto = cli._open_kwargs(base, None, True)
+    assert auto == {**base, "auto_confirm": True}
+
+    combined = cli._open_kwargs(base, cli._ParamSetup(params={"v": "x"}, policy=policy, use_decide=True), True)
     assert combined["params"] == {"v": "x"}
     assert callable(combined["decide"])
+    assert combined["auto_confirm"] is True
 
 
 def test_subprocess_failed_carries_exit_code_and_message():
@@ -1873,7 +1878,7 @@ def test_ctrl_c_withdraws_a_held_decision_without_repeating() -> None:
     with StubThread(accept_window=10.0, keepalive_min=0.2) as stub_thread:
         stub = stub_thread.stub
         assert stub is not None
-        peer = stub.peer("reader", STREAM_PATH, keepalive=0)
+        peer = stub.peer("reader", STREAM_PATH, keepalive=0, confirm="manual")
         peer_future: list[Any] = []
 
         def start_peer_when_client_waits() -> None:

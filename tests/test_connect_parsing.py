@@ -272,6 +272,12 @@ def test_parse_offer_rejects_legacy_ack_member() -> None:
         _parse_offer(payload, "reader")
 
 
+def test_parse_liveness_only_offer_has_no_reject_url() -> None:
+    offer = _parse_offer(offer_payload(reject=None), "reader")
+    assert isinstance(offer, _Offer)
+    assert offer.reject_url is None
+
+
 def test_parse_offer_accepts_zero_expires_in() -> None:
     offer = _parse_offer(offer_payload(expires_in=0), "reader")
     assert offer.expires_in == 0

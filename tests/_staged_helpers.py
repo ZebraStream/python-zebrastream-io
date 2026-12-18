@@ -173,14 +173,15 @@ async def matched_pair(
     *,
     path: str = "/demo/stream",
     first_role: str = "reader",
+    confirm: str = "manual",
     keepalive: int = 0,
     reader_params: typing.Mapping[str, str] | None = None,
     writer_params: typing.Mapping[str, str] | None = None,
     until_timeout: float = 3.0,
 ) -> tuple[typing.Any, typing.Any, dict[str, typing.Any], asyncio.Task[typing.Any]]:
     """Register both peers; return T1, T2, T1's raw offer and T2's open wait."""
-    reader = stub.peer("reader", path, params=reader_params, keepalive=keepalive)
-    writer = stub.peer("writer", path, params=writer_params, keepalive=keepalive)
+    reader = stub.peer("reader", path, params=reader_params, keepalive=keepalive, confirm=confirm)  # type: ignore[arg-type]
+    writer = stub.peer("writer", path, params=writer_params, keepalive=keepalive, confirm=confirm)  # type: ignore[arg-type]
     first, second = (reader, writer) if first_role == "reader" else (writer, reader)
     first_task = asyncio.create_task(first.wait())
     await until(lambda: len(stub.wait_requests) >= 1, timeout=until_timeout)

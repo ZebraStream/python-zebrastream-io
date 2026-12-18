@@ -320,7 +320,7 @@ async def _reader_meets_rejecting_peer(stub: ConnectStub, decide: Callable[[Offe
 
     reader_task = asyncio.ensure_future(asyncio.wait_for(asyncio.to_thread(reader_fn), TIMEOUT))
     await until(lambda: len(stub.wait_requests) >= 1, timeout=5.0)
-    peer = stub.peer("writer", PATH, keepalive=0)
+    peer = stub.peer("writer", PATH, keepalive=0, confirm="manual")
     peer_result = await asyncio.wait_for(peer.wait(), TIMEOUT)
     await reader_task
     return caught.get("exc"), peer_result
@@ -483,7 +483,7 @@ def _start_peer_when_client_waits(
 
     def run() -> None:
         assert wait_until(lambda: len(stub.wait_requests) >= 1, timeout=5)
-        peer = stub.peer(peer_role, PATH, keepalive=0)
+        peer = stub.peer(peer_role, PATH, keepalive=0, confirm="manual")
         peer_future.append(stub_thread.submit(peer.wait()))
 
     thread = threading.Thread(target=run, daemon=True)

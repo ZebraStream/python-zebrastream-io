@@ -133,7 +133,7 @@ async def test_wait_sends_params_and_returns_offer() -> None:
         task = asyncio.create_task(conn.wait())
         while not stub.wait_requests:
             await asyncio.sleep(0.01)
-        writer = stub.peer("writer", PATH, keepalive=0, params={"w": "1"})
+        writer = stub.peer("writer", PATH, keepalive=0, params={"w": "1"}, confirm="manual")
         writer_task = asyncio.create_task(writer.wait())
         before = asyncio.get_running_loop().time()
         offer = await asyncio.wait_for(task, 3)
@@ -333,6 +333,22 @@ async def test_manual_wait_refuses_a_dispatched_outcome(caplog: pytest.LogCaptur
     assert "dispatched outcome" in str(info.value)
     assert "SECRET-TRANSFER" not in str(info.value)
     assert "dispatched on wait" not in caplog.text
+    assert conn._waiting is False
+
+
+async def test_manual_wait_refuses_a_liveness_only_offer(caplog: pytest.LogCaptureFixture) -> None:
+    async def handler(request: web.Request) -> web.StreamResponse:
+        payload = offer_payload(f"{request.scheme}://{request.host}", peer_params={"k": "v"})
+        payload["reject"] = None
+        return json_response(payload)
+
+    caplog.set_level("DEBUG", logger="zebrastream.io._core")
+    async with raw_api(handler) as (base, _origin):
+        conn = _connector(base)
+        with pytest.raises(ConnectionFailedError) as info:
+            await conn.wait()
+    assert "liveness-only offer" in str(info.value)
+    assert "Connect matched" not in caplog.text
     assert conn._waiting is False
 
 

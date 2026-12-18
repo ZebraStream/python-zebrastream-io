@@ -103,24 +103,10 @@ def _payload(size: int) -> bytes:
 
 
 @asynccontextmanager
-async def _offer_outcome_server(expires_in: int) -> AsyncIterator[str]:
-    """Serve one manual wait offer and an accept that dispatches an outcome."""
+async def _wait_outcome_server(expires_in: int) -> AsyncIterator[str]:
+    """Serve a single auto-confirm wait that answers with a dispatched outcome."""
 
-    async def wait_handler(request: web.Request) -> web.Response:
-        origin = f"{request.scheme}://{request.host}"
-        payload = {
-            "status": 200,
-            "state": "matched",
-            "session": "monotonic-session",
-            "role": "reader",
-            "expires_in": 60,
-            "peer": {"role": "writer", "params": {}},
-            "accept": {"url": f"{origin}/accept"},
-            "reject": {"url": f"{origin}/reject"},
-        }
-        return web.Response(body=json.dumps(payload).encode(), content_type="application/json")
-
-    async def accept_handler(request: web.Request) -> web.Response:
+    async def handler(request: web.Request) -> web.Response:
         origin = f"{request.scheme}://{request.host}"
         payload = {
             "status": 200,
@@ -137,8 +123,7 @@ async def _offer_outcome_server(expires_in: int) -> AsyncIterator[str]:
         return web.Response(body=json.dumps(payload).encode(), content_type="application/json")
 
     app = web.Application()
-    app.router.add_route("POST", "/v0/{stream:.*}:wait", wait_handler)
-    app.router.add_route("PUT", "/accept", accept_handler)
+    app.router.add_route("POST", "/v0/{stream:.*}:wait", handler)
     server = TestServer(app)
     await server.start_server()
     try:
@@ -169,7 +154,7 @@ async def _raw_server(handler: Handler, path: str = "/data/raw") -> AsyncIterato
 async def test_writer_full_transfer(size: int, client_first: bool) -> None:
     payload = _payload(size)
     async with ConnectStub(accept_window=5.0) as stub:
-        peer = stub.peer("reader", PATH, keepalive=0, params={"proto": "job/1"})
+        peer = stub.peer("reader", PATH, keepalive=0, confirm="manual", params={"proto": "job/1"})
         sdk_outcome, outcome = await pair_sdk_with_peer(
             stub, "writer", peer, stream_path=STREAM_PATH, client_first=client_first
         )
@@ -203,7 +188,7 @@ async def test_writer_full_transfer(size: int, client_first: bool) -> None:
 async def test_reader_full_transfer(size: int, client_first: bool) -> None:
     payload = _payload(size)
     async with ConnectStub(accept_window=5.0) as stub:
-        peer = stub.peer("writer", PATH, keepalive=0, params={"proto": "job/1"})
+        peer = stub.peer("writer", PATH, keepalive=0, confirm="manual", params={"proto": "job/1"})
         sdk_outcome, outcome = await pair_sdk_with_peer(
             stub, "reader", peer, stream_path=STREAM_PATH, client_first=client_first
         )
@@ -293,6 +278,7 @@ async def test_veto_raises_peer_declined_transfer(client_role: str) -> None:
             other_role(client_role),
             PATH,
             keepalive=0,
+            confirm="manual",
             params={"proto": "job/2"},
         )
         opener = core.open_reader if client_role == "reader" else core.open_writer
@@ -332,7 +318,7 @@ async def test_veto_raises_peer_declined_transfer(client_role: str) -> None:
 
 async def test_sync_facade_maps_veto_to_connection_aborted() -> None:
     async with ConnectStub(accept_window=5.0) as stub:
-        peer = stub.peer("writer", PATH, keepalive=0, params={"proto": "job/2"})
+        peer = stub.peer("writer", PATH, keepalive=0, confirm="manual", params={"proto": "job/2"})
         peer_task = asyncio.create_task(peer.wait())
         await until(lambda: len(stub.wait_requests) >= 1)
 
@@ -367,7 +353,7 @@ async def test_expired_token_sends_no_data_request(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(core, "TRANSFER_START_MARGIN", 10_000.0)
 
     async with ConnectStub(accept_window=5.0) as stub:
-        peer = stub.peer(other_role(client_role), PATH, keepalive=0)
+        peer = stub.peer(other_role(client_role), PATH, keepalive=0, confirm="manual")
         sdk_outcome, _ = await pair_sdk_with_peer(stub, client_role, peer, stream_path=STREAM_PATH, client_first=False)
         opener = AsyncReader.open if client_role == "reader" else AsyncWriter.open
         with pytest.raises(ConnectionFailedError) as excinfo:
@@ -397,16 +383,15 @@ async def test_remaining_counts_from_receipt_on_time_monotonic(
     monkeypatch.setattr(loop, "time", real_monotonic)
     monkeypatch.setattr(core.time, "monotonic", lambda: 1000.0)
 
-    async with _offer_outcome_server(expires_in=600) as base:
-        connector = Connector(
+    async with _wait_outcome_server(expires_in=600) as base:
+        # auto_confirm=True: the wait itself delivers the dispatched outcome.
+        outcome = await Connector(
             STREAM_PATH,
             "read",
             access_token="key",
             connect_api_url=base,
             keepalive_interval=0,
-        )
-        async with await connector.wait() as offer:
-            outcome = await offer.accept()
+        ).wait(auto_confirm=True)
 
     assert isinstance(outcome, Outcome)
     assert outcome.transfer is not None

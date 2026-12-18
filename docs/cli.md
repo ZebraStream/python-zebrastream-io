@@ -64,7 +64,7 @@ syntax) before any network use; any failure exits with code 2. A static
 placeholder values is rejected at startup (exit 2) instead of rejecting every
 peer.
 
-### Rejection and strict params
+### Rejection, strict params and auto-confirm
 
 `--reject-unknown-params` (config `reject_unknown_params`, environment
 `ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=true`; precedence CLI > environment > config
@@ -75,12 +75,20 @@ peer stays `params not accepted`; the local warning names only the first
 undeclared key when it matches the declared-key grammar (sanitized) and never
 a value; an invalid or over-long key is reported with fixed text.
 
-`--reject-unknown-params` can only be switched on from the command line. In
-the config file or environment it accepts `true`/`false`, `yes`/`no`, `on`/`off`
-and `1`/`0` (case-insensitive for the words); a config
-`reject_unknown_params: true` can therefore be turned off with
-`ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=false` (or `0`), which is useful when a
-config file otherwise enables it. Any other value exits with code 2.
+`--auto-confirm` (config `auto_confirm`, environment
+`ZEBRASTREAM_AUTO_CONFIRM=true`; precedence CLI > environment > config file)
+opens the stream with `auto_confirm=True` (wire `confirm=auto`), saving the
+decision round trip; it installs no `decide` callback. It exits with code 2
+when any accept rule, reply template (from any source) or
+`--reject-unknown-params` is configured, because decisions need the manual
+round trip; `--param` is allowed.
+
+Boolean options (`--auto-confirm`, `--reject-unknown-params`) can only be
+switched on from the command line. In the config file or environment they
+accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0` (case-insensitive
+for the words); a config `auto_confirm: true` can therefore be turned off with
+`ZEBRASTREAM_AUTO_CONFIRM=false` (or `0`), which is useful when a config file
+otherwise enables it. Any other value exits with code 2.
 
 A policy rejection sends the fixed message `params not accepted` (peer values
 are never echoed), waits 1 s and waits for the next peer. Policy rejections
@@ -186,7 +194,7 @@ Diagnostics go to stderr; stdout carries only stream data.
 |---|---|
 | 0 | Success |
 | 1 | Generic failure, including a peer that rejected or withdrew (`PeerRejectedError`), a peer that declined the transfer (`PeerDeclinedTransferError`), a missing config file, connection failure, Ctrl-C, or another unexpected error |
-| 2 | Usage error: bad option value, missing or mismatched config `mode`, missing stream path, invalid key/regex/template (including an undeclared placeholder), non-string/non-boolean config value, body over cap |
+| 2 | Usage error: bad option value, missing or mismatched config `mode`, missing stream path, invalid key/regex/template (including an undeclared placeholder), non-string/non-boolean config value, body over cap, `--auto-confirm` conflict |
 | 3 | Authentication error (`AuthenticationError`), or no access token configured |
 | 4 | Connect timeout (`ConnectionTimeoutError`); includes the rejected-peer count when a policy was active |
 | 5 | Peer disconnected mid-transfer or never arrived (`PeerDisconnectedError`, `PeerNotArrivedError`) |
@@ -288,10 +296,16 @@ access_token: YOUR_ACCESS_TOKEN
 #   status: ok
 
 # Reject peers that send undeclared parameter keys (optional, default: false)
-# Reserved 'zs.' keys are ignored
+# Reserved 'zs.' keys are ignored; cannot be combined with auto_confirm
 # Boolean values: true/false, yes/no, on/off, 1/0 (CLI can only switch on;
 # env ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=false overrides a true here)
 # reject_unknown_params: true
+
+# Skip the decision round trip (optional, default: false)
+# Cannot be combined with accept_params, reply or reject_unknown_params
+# Boolean values: true/false, yes/no, on/off, 1/0 (CLI can only switch on;
+# env ZEBRASTREAM_AUTO_CONFIRM=false overrides a true here)
+# auto_confirm: true
 ```
 
 ### Command examples

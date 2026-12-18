@@ -4,7 +4,7 @@
 The loop is exercised against the real in-process
 :mod:`tests.connect_stub`, which implements both sides of the Connect
 handshake (held, detached and reattached decisions, stored answers, transfer
-veto and the decision fault hooks).  The offer is built
+veto, liveness-only offers and the decision fault hooks).  The offer is built
 exactly as :meth:`Connector.wait` builds it: a raw wait through :meth:`StubPeer.wait` and
 then :func:`_parse_offer`, with ``received_at`` taken from ``loop.time()``.
 
@@ -79,6 +79,7 @@ from zebrastream.io._core import (
 from zebrastream.io._exceptions import (
     ConnectionFailedError,
     ConnectionTimeoutError,
+    PeerDeclinedTransferError,
     PeerRejectedError,
 )
 
@@ -154,7 +155,7 @@ async def _deadline_handler(
 
 
 # ---------------------------------------------------------------------------
-# Happy paths: both arrival orders, transfer
+# Happy paths: both arrival orders, transfer, liveness-only
 # ---------------------------------------------------------------------------
 
 
@@ -183,6 +184,65 @@ async def test_both_arrival_orders_end_to_end(
         assert outcome.role == first.role
         assert outcome.peer_reply == {"from": second.role}
         assert outcome.transfer is not None
+
+
+async def test_liveness_only_offer_uses_a_bodyless_accept(
+    monkeypatch: pytest.MonkeyPatch,
+    fast_decision_repeats: None,
+) -> None:
+    async with ConnectStub(accept_window=1.0, accept_grace=1.0) as stub:
+        first = stub.peer("reader", PATH, confirm="auto")
+        first_task = asyncio.create_task(first.wait())
+        await until(lambda: len(stub.wait_requests) >= 1)
+        await asyncio.sleep(1.05)  # the auto peer is stale at match time
+        second = stub.peer("writer", PATH)
+        second_task = asyncio.create_task(second.wait())
+        raw_offer = await asyncio.wait_for(first_task, 3)
+
+        assert "reject" not in raw_offer
+        offer = _parse_offer(raw_offer, "reader")
+        assert offer.reject_url is None
+
+        # A reject of a liveness-only offer is a programming error, and so is
+        # any body.
+        with pytest.raises(ValueError):
+            await _run_decision(
+                offer,
+                "reject",
+                received_at=asyncio.get_running_loop().time(),
+                connect_api_url=stub.connect_api_url,
+            )
+        with pytest.raises(ValueError):
+            await _run_decision(
+                offer,
+                "accept",
+                received_at=asyncio.get_running_loop().time(),
+                connect_api_url=stub.connect_api_url,
+                body=b"{}",
+            )
+        assert stub.decision_request_count == 0
+
+        task = _decision_task(stub, offer)
+        await until(lambda: len(stub.accept_requests) >= 1)
+        record = stub.decision_requests[0]
+        assert record.body == b""
+        assert "content-type" not in record.headers
+
+        second_offer = await asyncio.wait_for(second_task, 3)
+        await second.accept(second_offer)
+
+        result = await asyncio.wait_for(task, 3)
+        assert isinstance(result, _DecisionDone)
+        assert result.outcome is not None
+        assert result.outcome.transfer is not None
+
+        parts = urllib.parse.urlsplit(raw_offer["accept"]["url"])
+        assert record.raw_url_path_and_query == parts.path + "?" + parts.query
+
+
+# ---------------------------------------------------------------------------
+# Rejects (204), identical repeats and a counterpart reject
+# ---------------------------------------------------------------------------
 
 
 async def test_reject_204_with_identical_repeat(monkeypatch: pytest.MonkeyPatch, fast_decision_repeats: None) -> None:
@@ -802,7 +862,7 @@ async def test_send_decision_once_aborts_response_on_cancellation(
         role="reader",
         peer_role="writer",
         accept_url="http://x/accept",
-        reject_url="http://x/reject",
+        reject_url=None,
         expires_in=5,
     )
     with pytest.raises(asyncio.CancelledError):
@@ -837,7 +897,7 @@ async def test_transport_failure_never_leaks_the_decision_token(
         role="reader",
         peer_role="writer",
         accept_url=accept_url,
-        reject_url=f"{origin}{PATH}:reject?access_token={SECRET}",
+        reject_url=None,
         expires_in=1,
     )
     result = await _run_decision(
@@ -1203,6 +1263,32 @@ async def test_transfer_veto_either_side_both_orders(
             received_at=time.monotonic(),
         )
         assert declined.transfer is None
+
+        class _DeclinedConnector:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            async def wait(self, *, auto_confirm: bool = False) -> Any:
+                return declined
+
+        def open_data(outcome: Any) -> Any:
+            raise AssertionError("a declined transfer must not open the data phase")
+
+        monkeypatch.setattr(core, "Connector", _DeclinedConnector)
+        with pytest.raises(PeerDeclinedTransferError):
+            async with core._open_staged(
+                STREAM_PATH,
+                "read" if first_role == "reader" else "write",
+                None,
+                open_data,
+                access_token=None,
+                connect_timeout=None,
+                connect_api_url=None,
+                keepalive_interval=None,
+                params=None,
+                auto_confirm=True,
+            ):
+                pass
 
 
 async def test_stalled_decision_is_bounded_by_the_2e_horizon() -> None:

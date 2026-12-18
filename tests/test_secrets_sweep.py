@@ -140,7 +140,7 @@ async def test_successful_handshake_and_transfer_logs_no_secrets(
     caplog.set_level(logging.DEBUG, logger="zebrastream.io")
 
     async with ConnectStub(api_key=API_KEY, accept_window=5.0) as stub:
-        peer = stub.peer("reader", PATH, keepalive=0)
+        peer = stub.peer("reader", PATH, keepalive=0, confirm="manual")
         sdk_outcome, outcome = await pair_sdk_with_peer(
             stub, "writer", peer, stream_path=STREAM_PATH, connect_timeout=None
         )
@@ -193,7 +193,7 @@ async def test_decision_failure_logs_no_secrets(
         # A bare 302 is a final (non-Connect) answer: the decision fails without
         # a long retry horizon.
         stub.accept_action = DECISION_REDIRECT_302
-        peer = stub.peer("reader", PATH, keepalive=0)
+        peer = stub.peer("reader", PATH, keepalive=0, confirm="manual")
         start = asyncio.create_task(_connect_writer(stub))
         peer_wait: asyncio.Task[Any] | None = None
         try:

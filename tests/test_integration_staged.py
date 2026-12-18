@@ -43,7 +43,9 @@ from tests.integration_config import (
 )
 from zebrastream.io._core import (
     Accept,
+    AsyncReader,
     Offer,
+    Outcome,
     Reject,
 )
 from zebrastream.io._exceptions import PeerRejectedError
@@ -95,6 +97,62 @@ async def test_staged_round_trip_params_and_reply() -> None:
     assert out_r.peer_reply == writer_reply
     assert out_w.peer_params == reader_params
     assert out_w.peer_reply == reader_reply
+    assert data == payload
+
+
+@pytest.mark.anyio
+async def test_confirm_auto_dispatch_on_wait_and_manual_peer_reply() -> None:
+    """An auto reader gets a dispatched outcome on its wait and the manual writer's reply.
+
+    A conforming relay answers a fresh auto wait with the dispatched outcome
+    and a stale one with a liveness-only offer (bare accept); the reader
+    handles both paths.  If the relay predates ``confirm=auto`` it answers the
+    wait with HTTP 422; this test then fails rather than skipping silently.
+    """
+    stream_path = unique_stream_path("staged-auto-reader")
+    reader_token = read_token()
+    writer_token = write_token()
+    payload = b"hello from staged auto integration round trip"
+    reader_params = {"who": "reader", "n": "2"}
+    writer_params = {"who": "writer"}
+    writer_reply = {"from": "writer"}
+
+    async def reader() -> tuple[Outcome, bytes]:
+        connector = make_connector(stream_path, "read", reader_token, params=reader_params, **connect_kwargs())
+        answer = await connector.wait(auto_confirm=True)
+        if isinstance(answer, Offer):
+            # Stale auto wait: liveness-only offer.  A non-conforming server
+            # could send a full offer; a bare accept handles that too.
+            assert answer.liveness_only, "a conforming server offers only a stale auto peer"
+            async with answer:
+                outcome = await answer.accept()
+        else:
+            outcome = answer
+        assert isinstance(outcome, Outcome)
+        async with AsyncReader.open(outcome) as r:
+            return outcome, await r.read_all()
+
+    t_r = _spawn(reader())
+    await asyncio.sleep(1)
+    t_w = _spawn(
+        staged_peer(
+            make_connector(stream_path, "write", writer_token, params=writer_params, **connect_kwargs()),
+            "write",
+            reply=writer_reply,
+            payload=payload,
+        )
+    )
+    try:
+        (out_r, data), (out_w, _) = await asyncio.gather(t_r, t_w)
+    finally:
+        await cancel(t_r)
+        await cancel(t_w)
+
+    assert out_r.role == "reader"
+    assert out_w.role == "writer"
+    assert out_r.peer_params == writer_params
+    assert out_r.peer_reply == writer_reply
+    assert out_w.peer_params == reader_params
     assert data == payload
 
 

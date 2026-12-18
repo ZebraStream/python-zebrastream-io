@@ -4,8 +4,8 @@
 The in-process :mod:`tests.connect_stub` stub implements both sides of the
 protocol.  These tests stop at the wait answer: they either inspect the
 recorded wait request, drive ``Connector.wait()`` (and ``Offer.accept()`` with
-the ``_run_decision`` seam monkeypatched), or exercise answers (problems)
-that complete the wait without a decision.  Faults the stub cannot
+the ``_run_decision`` seam monkeypatched), or exercise answers (problems,
+auto-confirm outcomes) that complete the wait without a decision.  Faults the stub cannot
 inject (missed heartbeats, truncated bodies, non-Connect 5xx pages) use raw
 aiohttp handlers.
 
@@ -40,11 +40,15 @@ from tests._raw_connect import (
     problem_response,
     raw_api,
 )
+from tests._staged_helpers import make_connector
 from tests._staged_helpers import wait_offer as _wait_offer
 from tests.connect_stub import REDIRECT_302, ConnectStub, problem
 from zebrastream.io._core import (
     MAX_REQUEST_BODY_BYTES,
     Connector,
+    ConnectSession,
+    Offer,
+    Outcome,
     _build_wait_body,
     _ConnectBodyError,
     _Offer,
@@ -73,15 +77,22 @@ def _lower(headers: Mapping[str, str]) -> dict[str, str]:
     return {name.lower(): value for name, value in headers.items()}
 
 
+async def _wait_auto(*args: Any, **kwargs: Any) -> Offer | Outcome:
+    """One public auto-confirm wait: an outcome or a (liveness-only) offer."""
+    return await make_connector(*args, **kwargs).wait(auto_confirm=True)
+
+
 def _wait_task(
     stub: ConnectStub,
     mode: str = "read",
     *,
     keepalive_interval: int | None = 0,
+    auto_confirm: bool = False,
     **kwargs: Any,
 ) -> asyncio.Task[Any]:
+    call = _wait_auto if auto_confirm else _wait_offer
     return asyncio.create_task(
-        _wait_offer(
+        call(
             STREAM_PATH,
             mode,
             API_KEY,
@@ -172,6 +183,7 @@ async def test_wait_request_shape_is_post() -> None:
             keepalive_interval=30,
             connect_timeout=30,
             params=params,
+            auto_confirm=True,
         )
         await until(lambda: len(stub.wait_requests) >= 1)
         record = stub.wait_requests[0]
@@ -185,7 +197,7 @@ async def test_wait_request_shape_is_post() -> None:
     # no credential in the URL.
     assert set(record.query) == {"mode", "confirm", "keepalive", "timeout"}
     assert record.query["mode"] == ["read"]
-    assert record.query["confirm"] == ["manual"]
+    assert record.query["confirm"] == ["auto"]
     assert record.query["keepalive"] == ["30"]
     assert int(record.query["timeout"][0]) >= 1
     assert "access_token" not in record.query
@@ -369,9 +381,10 @@ async def test_manual_offer_is_passed_to_decision(monkeypatch: pytest.MonkeyPatc
             keepalive_interval=0,
             connect_timeout=5,
             params={"proto": "job/1"},
+            auto_confirm=False,
         )
         await until(lambda: len(stub.wait_requests) >= 1)
-        writer = stub.peer("writer", PATH, keepalive=0, params={"proto": "job/1"})
+        writer = stub.peer("writer", PATH, keepalive=0, params={"proto": "job/1"}, confirm="manual")
         writer_task = asyncio.create_task(writer.wait())
 
         staged = await asyncio.wait_for(reader, 3)
@@ -391,6 +404,123 @@ async def test_manual_offer_is_passed_to_decision(monkeypatch: pytest.MonkeyPatc
     assert staged.peer_params == {"proto": "job/1"}
     assert outcome.transfer is not None
     assert outcome.transfer.session_id == offer.session
+
+
+async def test_liveness_only_offer_is_passed_through(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    async def decision(offer: _Offer, kind: str, **kwargs: Any) -> core._DecisionDone:
+        captured["offer"] = offer
+        captured["kind"] = kind
+        captured["kwargs"] = kwargs
+        return _decision_done(offer)
+
+    monkeypatch.setattr(core, "_run_decision", decision)
+
+    # A stale auto peer receives the liveness-only offer (no ``reject``).
+    async with ConnectStub(accept_window=0.2, keepalive_min=0.05) as stub:
+        reader = _wait_task(
+            stub,
+            "read",
+            keepalive_interval=30,
+            connect_timeout=5,
+            auto_confirm=True,
+        )
+        await until(lambda: len(stub.wait_requests) >= 1)
+        await asyncio.sleep(0.35)  # age the wait past E
+        writer = stub.peer("writer", PATH, keepalive=0, confirm="manual")
+        writer_task = asyncio.create_task(writer.wait())
+
+        answer = await asyncio.wait_for(reader, 3)
+        assert isinstance(answer, Offer)
+        outcome = await answer.accept()
+        await cancel(writer_task)
+
+    offer = captured["offer"]
+    assert isinstance(offer, _Offer)
+    assert captured["kind"] == "accept"
+    assert captured["kwargs"]["body"] is None  # a liveness-only accept is body-less
+    assert offer.role == "reader"
+    assert offer.accept_url
+    assert offer.reject_url is None
+    assert outcome.transfer is not None
+    assert outcome.transfer.session_id == offer.session
+
+
+async def test_outcome_on_wait_without_transfer_is_peer_declined() -> None:
+    async with ConnectStub(accept_window=2.0) as stub:
+        reader = _wait_task(
+            stub,
+            "read",
+            keepalive_interval=0,
+            connect_timeout=5,
+            auto_confirm=True,
+        )
+        await until(lambda: len(stub.wait_requests) >= 1)
+        # A manual counterpart vetoes the transfer; the auto reader's implied
+        # consent cannot, so its wait ends with a veto outcome (no ``transfer``).
+        writer = stub.peer("writer", PATH, keepalive=0, confirm="manual")
+        offer = await asyncio.wait_for(writer.wait(), 3)
+        writer_accept = asyncio.create_task(writer.accept(offer, transfer=False))
+
+        answer = await asyncio.wait_for(reader, 3)
+        writer_outcome = await asyncio.wait_for(writer_accept, 3)
+
+    assert isinstance(answer, Outcome)
+    assert answer.transfer is None
+    assert answer.role == "reader"
+    assert writer_outcome["state"] == "dispatched"
+    assert "transfer" not in writer_outcome
+
+
+async def test_outcome_on_wait_with_transfer_builds_session() -> None:
+    transfer_url = "http://127.0.0.1:1/data?mode=read&session=s1"
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        assert request.method == "POST"
+        return json_response(
+            {
+                "status": 200,
+                "state": "dispatched",
+                "session": "session-1",
+                "role": "reader",
+                "peer": {
+                    "role": "writer",
+                    "params": {"proto": "job/1"},
+                    "reply": {"offset": "0"},
+                },
+                "transfer": {
+                    "url": transfer_url,
+                    "access_token": "transfer-token",
+                    "expires_in": 600,
+                },
+            }
+        )
+
+    async with raw_api(handler) as (base, _):
+        loop = asyncio.get_running_loop()
+        before = loop.time()
+        outcome = await _wait_auto(
+            stream_path=STREAM_PATH,
+            mode="read",
+            access_token="key",
+            connect_timeout=2,
+            connect_api_url=base,
+            keepalive_interval=0,
+        )
+        after = loop.time()
+
+    assert isinstance(outcome, Outcome)
+    session = outcome.transfer
+    assert isinstance(session, ConnectSession)
+    assert session.url == transfer_url
+    assert session.token == "transfer-token"
+    assert session.expires_in == 600
+    assert session.session_id == "session-1"
+    assert session.peer_params == {"proto": "job/1"}
+    assert session.peer_reply == {"offset": "0"}
+    assert before <= session.received_at <= after
+    assert session.remaining(loop.time()) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -485,7 +615,7 @@ async def test_redirect_is_not_followed() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Timeouts and heartbeat health accounting
+# Timeouts and heartbeat/liveness accounting
 # ---------------------------------------------------------------------------
 
 
@@ -891,7 +1021,7 @@ async def test_truncated_streamed_body_is_a_body_error() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Reconnect and heartbeat-health cases
+# Reconnect and liveness cases
 # ---------------------------------------------------------------------------
 
 
@@ -1162,7 +1292,7 @@ async def test_retry_after_is_honoured_on_a_wait(
 async def test_streamed_rejected_carries_retry_after(client_role: str) -> None:
     async with ConnectStub(accept_window=5.0, keepalive_min=0.05) as stub:
         # The client is T2, so its streamed wait ends with the rejected problem.
-        peer = stub.peer(other_role(client_role), PATH, params={"p": "1"})
+        peer = stub.peer(other_role(client_role), PATH, confirm="manual", params={"p": "1"})
         peer_task = asyncio.create_task(peer.wait())
         await until(lambda: len(stub.wait_requests) >= 1)
 

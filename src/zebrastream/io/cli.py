@@ -203,7 +203,21 @@ RejectUnknownParamsOption = Annotated[
             "Reject a peer that sends any parameter key not declared with --accept-param "
             "(keys with the reserved 'zs.' prefix are ignored; with no --accept-param every "
             "non-'zs.' key is rejected). Peer values are never echoed. Can also be set with "
-            "'reject_unknown_params: true' in the config file or ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=true."
+            "'reject_unknown_params: true' in the config file or ZEBRASTREAM_REJECT_UNKNOWN_PARAMS=true. "
+            "Cannot be combined with --auto-confirm."
+        ),
+    ),
+]
+
+AutoConfirmOption = Annotated[
+    bool,
+    typer.Option(
+        "--auto-confirm",
+        help=(
+            "Let the server skip the decision round trip (auto_confirm=True). Cannot be combined "
+            "with --accept-param/--reply, the accept_params/reply config tables, or "
+            "--reject-unknown-params: decisions need the manual round trip. --param is allowed. "
+            "Can also be set with 'auto_confirm: true' in the config file or ZEBRASTREAM_AUTO_CONFIRM=true."
         ),
     ),
 ]
@@ -518,6 +532,7 @@ def resolve_param_options(
     config: dict[str, Any],
     command: list[str],
     *,
+    auto_confirm: bool = False,
     reject_unknown_params: bool = False,
 ) -> _ParamSetup | None:
     """Resolve and validate params/accept_params/reply before any network use.
@@ -527,6 +542,8 @@ def resolve_param_options(
     ``EXIT_USAGE_ERROR`` (2) before ``zsfile.open`` is called.  Command
     templates are validated in every mode: an undeclared or malformed
     placeholder is an error even when no accept rule is declared.
+    ``auto_confirm`` cannot be combined with accept rules, reply templates or
+    ``reject_unknown_params`` because decisions need the manual round trip.
     """
     cli_params_map = _parse_kv_cli_option(cli_params, "--param")
     cli_accept_map = _parse_kv_cli_option(cli_accept_params, "--accept-param")
@@ -539,6 +556,21 @@ def resolve_param_options(
     params = {**config_params, **cli_params_map}
     accept = {**config_accept, **cli_accept_map}
     reply = {**config_reply, **cli_reply_map}
+
+    if auto_confirm and (accept or reply):
+        logger.error(
+            "auto_confirm cannot be combined with accept rules or reply templates "
+            "(set on the command line, environment or config file): "
+            "decisions need the manual round trip"
+        )
+        sys.exit(EXIT_USAGE_ERROR)
+    if auto_confirm and reject_unknown_params:
+        logger.error(
+            "auto_confirm cannot be combined with reject_unknown_params "
+            "(set on the command line, environment or config file): "
+            "decisions need the manual round trip"
+        )
+        sys.exit(EXIT_USAGE_ERROR)
 
     # Validate the outbound wait body (keys, encodability and the 4096-byte
     # server cap) before any network call, matching the Connector's startup.
@@ -630,6 +662,7 @@ def _describe_error_for_policy(exc: Exception, policy: ParamPolicy | None) -> st
 def _open_kwargs(
     kwargs: dict[str, Any],
     param_setup: _ParamSetup | None,
+    auto_confirm: bool,
 ) -> dict[str, Any]:
     """Build the ``zsfile.open`` keyword arguments for one stream open."""
     open_kwargs = dict(kwargs)
@@ -639,6 +672,8 @@ def _open_kwargs(
         policy = param_setup.policy
         if policy is not None and param_setup.use_decide:
             open_kwargs["decide"] = _logged_decide(policy)
+    if auto_confirm:
+        open_kwargs["auto_confirm"] = True
     return open_kwargs
 
 
@@ -861,6 +896,7 @@ class _StreamOptions:
     accept_params: list[str] | None
     reply: list[str] | None
     reject_unknown_params: bool
+    auto_confirm: bool
     unbuffered: bool
 
 
@@ -879,6 +915,7 @@ def _prepare_stream(
 
     config = load_config(global_opts.config_name, global_opts.config_file)
     reject_unknown_params = _resolve_bool_option(options.reject_unknown_params, config, "reject_unknown_params")
+    auto_confirm = _resolve_bool_option(options.auto_confirm, config, "auto_confirm")
     unbuffered = options.unbuffered or bool(config.get(unbuffered_key))
 
     resolved_stream_path, kwargs, config_command = prepare_stream_kwargs(args, global_opts, mode, config)
@@ -889,10 +926,11 @@ def _prepare_stream(
         options.reply,
         config,
         final_command,
+        auto_confirm=auto_confirm,
         reject_unknown_params=reject_unknown_params,
     )
     policy = param_setup.policy if param_setup is not None else None
-    open_kwargs = _open_kwargs(kwargs, param_setup)
+    open_kwargs = _open_kwargs(kwargs, param_setup, auto_confirm)
 
     logger.debug(f"Stream path: {resolved_stream_path}")
     logger.info(f"Opening stream for {verb}: {resolved_stream_path}")
@@ -1000,6 +1038,7 @@ def write(
     accept_params: AcceptParamOption = None,
     reply: ReplyOption = None,
     reject_unknown_params: RejectUnknownParamsOption = False,
+    auto_confirm: AutoConfirmOption = False,
     unbuffered_input: Annotated[
         bool,
         typer.Option(
@@ -1049,6 +1088,7 @@ def write(
             accept_params=accept_params,
             reply=reply,
             reject_unknown_params=reject_unknown_params,
+            auto_confirm=auto_confirm,
             unbuffered=unbuffered_input,
         ),
     )
@@ -1145,6 +1185,7 @@ def read(
     accept_params: AcceptParamOption = None,
     reply: ReplyOption = None,
     reject_unknown_params: RejectUnknownParamsOption = False,
+    auto_confirm: AutoConfirmOption = False,
     unbuffered_output: Annotated[
         bool,
         typer.Option(
@@ -1190,6 +1231,7 @@ def read(
             accept_params=accept_params,
             reply=reply,
             reject_unknown_params=reject_unknown_params,
+            auto_confirm=auto_confirm,
             unbuffered=unbuffered_output,
         ),
     )

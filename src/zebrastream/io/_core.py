@@ -186,7 +186,7 @@ def _check_param_key(key: str, what: str) -> None:
         raise ValueError(f"{what} key {key!r} uses the reserved 'zs.' prefix")
 
 
-# Connect wait-health tuning.  A wait that lasted at least this many seconds
+# Connect liveness tuning.  A wait that lasted at least this many seconds
 # (or proved the server healthy through a heartbeat) is not part of a
 # back-to-back re-match streak, so it resets the session-loss counter.
 # Module-level so tests can patch it.
@@ -368,15 +368,16 @@ class _Problem:
 class _Offer:
     """A parsed ``matched`` offer from a wait.
 
-    ``expires_in`` is the decision window ``E`` in relative seconds, counted
-    from receipt.
+    ``reject_url`` is ``None`` for a liveness-only offer: the peer answered it
+    with a bare accept and there is nothing to reject.  ``expires_in`` is the
+    decision window ``E`` in relative seconds, counted from receipt.
     """
 
     session: str
     role: str
     peer_role: str
     accept_url: str = field(repr=False)
-    reject_url: str = field(repr=False)
+    reject_url: str | None = field(repr=False)
     expires_in: int
     peer_params: dict[str, str] = field(default_factory=dict)
 
@@ -429,15 +430,17 @@ class _WaitAnswer:
     ``received_at`` is the ``loop.time()`` captured immediately after the
     response body was read and before it was parsed: the decision window ``E``
     and any relative ``expires_in`` are counted from receipt, not from the
-    later parse.
+    later parse.  ``received_monotonic`` is the same instant on the
+    :func:`time.monotonic` clock, which is the clock :class:`ConnectSession`
+    and its consumers use, so a data-phase session never mixes two clocks.
     ``not_immediate_rematch`` says whether the wait lasted at least
-    :data:`HEALTHY_WAIT_SECONDS` or proved the server healthy through its
-    heartbeats; both mean a following session loss is not part of a
-    back-to-back streak.
+    :data:`HEALTHY_WAIT_SECONDS` or proved liveness through heartbeats;
+    both mean a following session loss is not part of a back-to-back streak.
     """
 
     answer: _Offer | _Outcome | _Problem | _Expired
     received_at: float
+    received_monotonic: float
     sent_timeout: int | None
     not_immediate_rematch: bool
 
@@ -979,7 +982,10 @@ def _record_session(data: dict[str, object], role: str, noun: str) -> str:
 
 
 def _parse_offer(data: dict[str, object], role: str) -> _Offer:
-    """Parse a ``state: "matched"`` offer."""
+    """Parse a ``state: "matched"`` offer.
+
+    ``reject`` is optional: its absence marks a liveness-only offer.
+    """
     session = _record_session(data, role, "offer")
     expires_in = _valid_int(data.get("expires_in"))
     if expires_in is None or expires_in < 0:
@@ -999,12 +1005,14 @@ def _parse_offer(data: dict[str, object], role: str) -> _Offer:
         raise _ConnectProtocolError("Connect offer is missing the accept URL")
     reject = data.get("reject")
     if reject is None:
-        raise _ConnectProtocolError("Connect offer is missing 'reject'")
-    if not isinstance(reject, dict):
-        raise _ConnectProtocolError("Connect offer has an invalid 'reject'")
-    reject_url = reject.get("url")
-    if not isinstance(reject_url, str) or not reject_url:
-        raise _ConnectProtocolError("Connect offer is missing the reject URL")
+        reject_url: str | None = None
+    else:
+        if not isinstance(reject, dict):
+            raise _ConnectProtocolError("Connect offer has an invalid 'reject'")
+        raw_reject_url = reject.get("url")
+        if not isinstance(raw_reject_url, str) or not raw_reject_url:
+            raise _ConnectProtocolError("Connect offer is missing the reject URL")
+        reject_url = raw_reject_url
     return _Offer(
         session=session,
         role=role,
@@ -1218,10 +1226,10 @@ def _build_decision_body(
 
     ``kind`` is ``"accept"`` or ``"reject"``.  Defaults are omitted: an absent or
     empty ``reply`` and ``transfer`` in its default ``True`` state produce no
-    members, so a bare accept is body-less, as required (``{}`` is invalid
-    there).  A reject never carries ``transfer``.  A ``message`` is at most 512
-    UTF-8 bytes and ``retry_after`` is an integer in ``0..86400``; invalid
-    values raise ``ValueError``.  A body over the request
+    members, so a bare accept (and a liveness-only accept) is body-less, as required
+    (``{}`` is invalid there).  A reject never carries ``transfer``.  A
+    ``message`` is at most 512 UTF-8 bytes and ``retry_after`` is an integer in
+    ``0..86400``; invalid values raise ``ValueError``.  A body over the request
     body cap raises ``ValueError``.
     """
     payload: dict[str, object] = {}
@@ -1629,7 +1637,8 @@ async def _run_decision(
     its first submission (at most ``3 * E`` after the offer).
 
     ``kind`` is ``"accept"`` (``offer.accept_url``) or ``"reject"``
-    (``offer.reject_url``).
+    (``offer.reject_url``); a reject of a liveness-only offer raises
+    ``ValueError``, as does a body on a liveness-only accept.
     ``received_at`` is the monotonic ``loop.time()`` at which the offer body was
     received; ``E = min(max(1, offer.expires_in), DECISION_WINDOW_MAX)`` is
     counted from it for the "first decision within ``E``" rule.  The client
@@ -1671,6 +1680,10 @@ async def _run_decision(
     if kind not in ("accept", "reject"):
         raise ValueError(f"unknown decision kind {kind!r}; expected 'accept' or 'reject'")
     url = offer.accept_url if kind == "accept" else offer.reject_url
+    if url is None:
+        raise ValueError("a liveness-only offer has no reject URL")
+    if offer.reject_url is None and body is not None:
+        raise ValueError("a liveness-only offer must be answered with a body-less accept")
     if not _server_url_allowed(url, connect_api_url):
         return _DecisionFailed("refusing to send a decision over an insecure or invalid URL")
     target = yarl.URL(url, encoded=True)
@@ -1895,7 +1908,9 @@ async def _run_accepted_decision(
     Whichever of dispatch and withdrawal reaches the server first wins.  If the
     accept yields an outcome, the reject answers ``already-decided`` and the
     outcome stands.  If the accept answers ``withdrawn``, the session result comes
-    from the reject request.
+    from the reject request.  A liveness-only offer has no reject URL: an
+    explicit cancel simply detaches the held accept and returns
+    :class:`_DecisionWithdrawn` without sending a reject.
 
     Plain task cancellation (shutdown, timeouts, ``asyncio`` cancel) never sets
     ``cancel_event``; both requests are cancelled and ``CancelledError`` is
@@ -1922,6 +1937,13 @@ async def _run_accepted_decision(
             # withdrawal is pointless.  Do not send a reject that could only
             # answer ``already-decided``.
             return accept_task.result()
+
+        if offer.reject_url is None:
+            # A liveness-only offer cannot be withdrawn.  Stop the held accept
+            # (detach) and report the local cancel.
+            accept_task.cancel()
+            await asyncio.gather(accept_task, return_exceptions=True)
+            return _DecisionWithdrawn(offer.session)
 
         reject_task = asyncio.create_task(
             _run_withdrawal(
@@ -2257,6 +2279,13 @@ class Offer:
     offer with :data:`UNDECIDED_REJECT_MESSAGE`; an exception while an accept
     is in flight withdraws it; a plain task cancellation only detaches (the
     server resolves the session).
+
+    A liveness-only offer (:attr:`liveness_only`) is the answer to an auto
+    wait when the peer has already accepted: there is nothing to reject.  It
+    can only be accepted, and only with a bare :meth:`accept` (no ``reply`` or
+    ``transfer``).  Leaving it undecided -- by :meth:`withdraw`, or by leaving
+    ``async with offer`` without accepting -- sends nothing and lets the
+    session expire.
     """
 
     def __init__(
@@ -2287,6 +2316,15 @@ class Offer:
     @property
     def peer_role(self) -> str:
         return self._offer.peer_role
+
+    @property
+    def liveness_only(self) -> bool:
+        """Whether the peer already accepted and this offer has no reject URL.
+
+        A liveness-only offer has nothing to reject: accept it with a bare
+        :meth:`accept`, or leave it undecided and let the session expire.
+        """
+        return self._offer.reject_url is None
 
     @property
     def peer_params(self) -> dict[str, str]:
@@ -2324,8 +2362,13 @@ class Offer:
         cap-checked before the wire).  ``transfer=False`` asks for a
         Connect-only exchange.
 
+        On a liveness-only offer (:attr:`liveness_only`) the accept must be
+        body-less: passing ``reply`` or ``transfer=False`` raises
+        ``ValueError`` and leaves the offer undecided.
+
         Raises:
-            ValueError: Invalid ``reply``, non-bool ``transfer`` or an over-cap body.
+            ValueError: Invalid ``reply``, non-bool ``transfer``, an over-cap
+                body, or a non-bare accept of a liveness-only offer.
             OfferDecidedError: The offer was already decided.
             PeerRejectedError: The peer rejected the match.
             WithdrawnError: :meth:`withdraw` withdrew this accept.
@@ -2341,6 +2384,12 @@ class Offer:
             raise OfferDecidedError("accept", current_state=self._state)
         if not isinstance(transfer, bool):
             raise ValueError(f"transfer must be a bool, got {type(transfer).__name__}")
+        if self._offer.reject_url is None and (reply or not transfer):
+            if reply:
+                _validate_param_map(reply, field_name="reply")
+            raise ValueError(
+                "a liveness-only offer must be accepted with a bare accept; reply and transfer are not allowed"
+            )
         body = _build_decision_body("accept", reply=reply, transfer=None if transfer else False)
         return await self._mapped(self._accept(body))
 
@@ -2435,8 +2484,13 @@ class Offer:
     ) -> None:
         """Reject the offer.
 
+        A liveness-only offer has nothing to reject (:attr:`liveness_only`):
+        this raises ``ValueError`` and the offer stays undecided; accept it
+        instead.
+
         Raises:
-            ValueError: Invalid ``message``/``retry_after``/``reply`` or an over-cap body.
+            ValueError: Invalid ``message``/``retry_after``/``reply`` or an
+                over-cap body, or a reject of a liveness-only offer.
             OfferDecidedError: The offer was already decided.
             ConnectionFailedError: A final decision failure, or an unexpected
                 error (mapped, never raw).
@@ -2445,6 +2499,8 @@ class Offer:
         if self._state != "undecided":
             raise OfferDecidedError("reject", current_state=self._state)
         body = _build_decision_body("reject", reply=reply, message=message, retry_after=retry_after)
+        if self._offer.reject_url is None:
+            raise ValueError("a liveness-only offer has nothing to reject; accept it instead")
         await self._mapped(self._reject(body))
 
     async def _reject(self, body: bytes | None) -> None:
@@ -2475,11 +2531,21 @@ class Offer:
         the peer is released with a withdrawal reject.  If the accepting task
         was cancelled after submission, its possibly recorded accept is
         withdrawn the same way.  A no-op once the decision has resolved.
+
+        A liveness-only offer (:attr:`liveness_only`) has nothing to reject:
+        the peer already accepted.  An undecided liveness-only offer is marked
+        decided without sending anything (the peer already accepted; leaving it
+        undecided without accepting lets the session expire); a held accept is
+        detached the same way with no reject.
         """
         send_reject = False
         if self._state == "undecided":
             self._state = "decided"
             self._settled.set()
+            if self.liveness_only:
+                # The peer already accepted: nothing to send, and leaving the
+                # offer undecided lets the session expire.
+                return
             send_reject = True
         elif self._state == "accepting":
             # _run_accepted_decision sends the withdrawal reject and the held
@@ -2491,6 +2557,9 @@ class Offer:
         # Undecided, or the accepting task was cancelled (before or while we
         # waited): the accept may be recorded, so withdraw it with a reject.
         self._detached = False
+        if self._offer.reject_url is None:
+            # A liveness-only offer has no reject URL: nothing to send.
+            return
         connector = self._connector
         try:
             await _run_withdrawal(
@@ -2519,6 +2588,12 @@ class Offer:
             return
         if self._state != "undecided":
             return
+        if self.liveness_only:
+            # The peer already accepted: there is nothing to reject and no
+            # request to send.  Leaving the offer undecided lets the session
+            # expire; mark it decided so a later decision raises.
+            await self.withdraw()
+            return
         try:
             await self.reject(UNDECIDED_REJECT_MESSAGE)
         except Exception:
@@ -2532,6 +2607,18 @@ class _ReceivedOffer:
     """A parsed offer plus the ``loop.time()`` of its body's receipt."""
 
     offer: _Offer
+    received_at: float
+
+
+@dataclass(frozen=True)
+class _ReceivedOutcome:
+    """A dispatched outcome delivered on a wait, with its receipt time.
+
+    ``received_at`` is on the ``time.monotonic`` clock (the clock the data
+    phase's :meth:`ConnectSession.remaining` compares against).
+    """
+
+    outcome: _Outcome
     received_at: float
 
 
@@ -2552,8 +2639,8 @@ class Connector:
     Holds the state that spans several waits: one ``connect_timeout`` deadline
     (including reconnects), the outage budget, the consecutive session-loss
     counter and any pending back-off.  ``params`` is validated and cap-checked
-    here, before any network call.  Waits always use ``confirm=manual``, so
-    every offer is a full offer.
+    here, before any network call.  Those counters and the deadline are shared
+    across waits regardless of their ``auto_confirm`` setting.
     """
 
     def __init__(
@@ -2614,10 +2701,32 @@ class Connector:
     def stream_path(self) -> str:
         return self._stream_path
 
-    async def wait(self) -> Offer:
-        """Wait for the next peer and return its offer.
+    @typing.overload
+    async def wait(self, *, auto_confirm: typing.Literal[False] = False) -> Offer: ...
+
+    @typing.overload
+    async def wait(self, *, auto_confirm: typing.Literal[True]) -> Offer | Outcome: ...
+
+    @typing.overload
+    async def wait(self, *, auto_confirm: bool) -> Offer | Outcome: ...
+
+    async def wait(self, *, auto_confirm: bool = False) -> Offer | Outcome:
+        """Wait for the next peer and return its offer or, with ``auto_confirm=True``, an outcome.
+
+        ``auto_confirm`` is per-wait; the deadline, outage budget and loss
+        counter are shared across waits regardless of mode.
+
+        ``auto_confirm=False`` (the default) always yields a full
+        :class:`Offer`; a dispatched outcome or a liveness-only offer from a
+        non-conforming server is a protocol error.
+
+        ``auto_confirm=True`` tells the server this peer's consent is implied,
+        so the wait may be answered with a dispatched :class:`Outcome` directly
+        (including a Connect-only/veto outcome whose ``transfer`` is ``None``),
+        or with a full or liveness-only :class:`Offer`.
 
         Raises:
+            TypeError: ``auto_confirm`` is not a ``bool``.
             ConnectionTimeoutError: The ``connect_timeout`` deadline expired.
             AuthenticationError: Authentication/authorization failed.
             PeerRejectedError: The peer rejected on the wait.
@@ -2625,15 +2734,33 @@ class Connector:
                 replaced, exhausted outage budget, or too many session losses).
             ZebraStreamStateError: Another wait is already in progress.
         """
+        if not isinstance(auto_confirm, bool):
+            raise TypeError(f"auto_confirm must be a bool, not {auto_confirm!r}")
         if self._waiting:
             raise ZebraStreamStateError("a wait is already in progress", operation="wait")
         self._waiting = True
         try:
-            answer = await self._wait_answer()
+            answer = await self._wait_answer(auto_confirm)
         finally:
             self._waiting = False
+        if isinstance(answer, _ReceivedOutcome):
+            return self._outcome_from_wait(answer)
         assert isinstance(answer, _ReceivedOffer)
         return Offer(answer.offer, connector=self, received_at=answer.received_at)
+
+    def _outcome_from_wait(self, received: _ReceivedOutcome) -> Outcome:
+        """Convert an outcome delivered on a wait to the public :class:`Outcome`.
+
+        Builds the same fields :meth:`Offer.accept` does.  A Connect-only or
+        veto outcome (``transfer is None``) is a normal result here, never a
+        raise.
+        """
+        return _public_outcome(
+            received.outcome,
+            stream_path=self._stream_path,
+            connect_api_url=self._connect_api_url,
+            received_at=received.received_at,
+        )
 
     def _record_loss(
         self,
@@ -2850,14 +2977,16 @@ class Connector:
         self,
         session: aiohttp.ClientSession,
         remaining: float | None,
+        auto_confirm: bool,
     ) -> _WaitAnswer:
         """Run one ``POST`` wait request and parse its answer.
 
         ``received_at`` is captured immediately after the body is read and
         before it is parsed, because the decision window and any relative
         ``expires_in`` are counted from receipt.  ``answer`` is the parsed
-        record: an offer, an ``expired`` record for an unanswered wait, or a
-        problem.  ``not_immediate_rematch`` says
+        record: an offer (full or liveness-only), an outcome delivered directly
+        to an ``auto_confirm=True`` wait, an ``expired`` record for an unanswered wait,
+        or a problem.  ``not_immediate_rematch`` says
         whether this wait lasted at least :data:`HEALTHY_WAIT_SECONDS` seconds
         or proved the server healthy through its heartbeats; both mean the next
         session loss is not a back-to-back re-match and resets the loss count.
@@ -2871,7 +3000,7 @@ class Connector:
             healthy_from_heartbeat = True
             self._mark_healthy()
 
-        query: dict[str, str] = {"mode": self._mode, "confirm": "manual"}
+        query: dict[str, str] = {"mode": self._mode, "confirm": "auto" if auto_confirm else "manual"}
         if self._keepalive_on:
             query["keepalive"] = str(self._keepalive_requested)
         sent_timeout: int | None = None
@@ -2943,8 +3072,11 @@ class Connector:
                     read_effective = effective
             raw = await _read_streamed_body(resp, header_time, read_effective, _on_healthy)
             # Capture receipt before parsing; the decision window and every
-            # relative ``expires_in`` are counted from this instant.
+            # relative ``expires_in`` are counted from this instant.  Keep a
+            # second capture on the ``time.monotonic`` clock so a data-phase
+            # session's ``remaining()`` never mixes clocks with ``loop.time()``.
             received_at = loop.time()
+            received_monotonic = time.monotonic()
         except BaseException:
             # Cancellation or any other failure must not close the live TLS
             # transport gracefully, which can block the loop.
@@ -2970,22 +3102,29 @@ class Connector:
         return _WaitAnswer(
             answer=parsed,
             received_at=received_at,
+            received_monotonic=received_monotonic,
             sent_timeout=sent_timeout,
             not_immediate_rematch=not_immediate_rematch,
         )
 
-    async def _wait_answer(self) -> _ReceivedOffer:
-        """Run the wait loop once.
+    async def _wait_answer(
+        self,
+        auto_confirm: bool,
+    ) -> _ReceivedOffer | _ReceivedOutcome:
+        """Run the wait loop once for ``auto_confirm``.
 
-        Returns the parsed offer with its receipt time.  A pending recorded
-        loss is applied first.
+        Returns the parsed offer with its receipt time, or the outcome record
+        when the wait itself delivered a dispatched outcome (``auto_confirm=True``),
+        so the caller can build a public :class:`Outcome` (including a
+        Connect-only one without a transfer).  A pending recorded loss is
+        applied first.
         """
         try:
             if self._deadline is None and self._connect_timeout is not None:
                 self._deadline = asyncio.get_running_loop().time() + self._connect_timeout
             await self._apply_pending_loss()
             async with aiohttp.ClientSession() as session:
-                return await self._wait_loop(session)
+                return await self._wait_loop(session, auto_confirm)
         except (ConnectionTimeoutError, AuthenticationError, ConnectionFailedError):
             raise
         except Exception as exc:
@@ -2994,7 +3133,8 @@ class Connector:
     async def _wait_loop(
         self,
         session: aiohttp.ClientSession,
-    ) -> _ReceivedOffer:
+        auto_confirm: bool,
+    ) -> _ReceivedOffer | _ReceivedOutcome:
         while True:
             remaining = self._remaining()
             if remaining is not None and remaining <= 0:
@@ -3005,7 +3145,7 @@ class Connector:
                 # so the server's ``expired`` record or a boundary offer is not
                 # cancelled by the client just before it arrives.
                 wait = await asyncio.wait_for(
-                    self._wait_once(session, remaining),
+                    self._wait_once(session, remaining, auto_confirm),
                     None if remaining is None else remaining + WAIT_DEADLINE_SLACK,
                 )
             except asyncio.TimeoutError as exc:
@@ -3090,11 +3230,27 @@ class Connector:
                 continue
 
             if isinstance(answer, _Outcome):
-                # A wait is only ever answered with an offer; refuse before
-                # turning the outcome into a session.
+                if not auto_confirm:
+                    # A manual wait is only ever answered with an offer; refuse
+                    # before turning the outcome into a session.
+                    raise self._failure(
+                        None,
+                        "protocol violation: the wait was answered with a dispatched outcome instead of an offer",
+                    )
+                # An outcome delivered on an auto_confirm=True wait has no decision
+                # URL and cannot be fetched again.  Its relative expiry is
+                # counted from the wait body's receipt.
+                self._mark_healthy()
+                logger.info("Connect dispatched on wait (session %s)", answer.session)
+                return _ReceivedOutcome(outcome=answer, received_at=wait.received_monotonic)
+
+            if not auto_confirm and answer.reject_url is None:
+                # A manual wait is only ever answered with a full offer; a
+                # liveness-only offer has no reject URL and cannot be answered
+                # with a full decision either.
                 raise self._failure(
                     None,
-                    "protocol violation: the wait was answered with a dispatched outcome instead of an offer",
+                    "protocol violation: the wait was answered with a liveness-only offer instead of a full offer",
                 )
 
             # An offer that arrives within the deadline slack is still
@@ -3161,16 +3317,24 @@ async def _open_staged(
     keepalive_interval: int | None,
     params: typing.Mapping[str, str] | None,
     validate: typing.Callable[[], object] | None = None,
+    auto_confirm: bool = False,
     _offer_sink: typing.Callable[[Offer | None], None] | None = None,
 ) -> typing.AsyncIterator[_T]:
     """Shared body of :func:`open_reader` / :func:`open_writer`.
 
     ``validate`` runs before the first ``wait()`` so a usage error never
-    follows network traffic; it raises on invalid data options.  ``_offer_sink``
+    follows network traffic; it raises on invalid data options.
+    ``auto_confirm`` is validated when the context manager is entered, before
+    any network use; ``True`` requires ``decide is None``.  ``_offer_sink``
     (private, for the sync wrapper's abort) receives each :class:`Offer`
     before ``decide`` runs and ``None`` once it is resolved (accepted,
-    rejected or lost).
+    rejected or lost); it is not called for an :class:`Outcome` returned
+    directly by an auto wait.
     """
+    if not isinstance(auto_confirm, bool):
+        raise TypeError(f"auto_confirm must be a bool, not {auto_confirm!r}")
+    if auto_confirm and decide is not None:
+        raise ValueError("a decision needs auto_confirm=False")
     conn = Connector(
         stream_path,
         mode,
@@ -3184,7 +3348,11 @@ async def _open_staged(
         validate()
     outcome: Outcome | None = None
     while outcome is None:
-        offer = await conn.wait()
+        answer = await conn.wait(auto_confirm=auto_confirm)
+        if isinstance(answer, Outcome):
+            outcome = answer
+            continue
+        offer = answer
         if _offer_sink is not None:
             _offer_sink(offer)
         try:
@@ -3229,6 +3397,7 @@ def open_reader(
     params: typing.Mapping[str, str] | None = None,
     block_size: int = 4096,
     passphrase: str | None = None,
+    auto_confirm: bool = False,
     _offer_sink: typing.Callable[[Offer | None], None] | None = None,
 ) -> typing.AsyncContextManager[AsyncReader]:
     """Connect as the reader and open the data phase in one call.
@@ -3243,6 +3412,15 @@ def open_reader(
     ``block_size`` and ``passphrase`` are the :meth:`AsyncReader.open` data
     options.
 
+    ``auto_confirm=True`` (default ``False``) lets the server skip the separate
+    decision round trip, saving one round trip: a dispatched outcome from the
+    wait opens the data phase directly, and a matched offer (including a
+    liveness-only offer, whose peer already accepted) is accepted with a bare
+    accept.  ``auto_confirm=True`` requires ``decide is None`` (a decision
+    needs ``auto_confirm=False``; a liveness-only offer cannot be rejected);
+    any non-bool value raises :class:`TypeError` when the context manager is
+    entered, still before any network use.
+
     ``decide`` must return within the offer's decision window
     (``offer.remaining()``); otherwise the server abandons the offer, which
     counts as a session loss (back-off, maximum consecutive losses).  After a
@@ -3250,7 +3428,9 @@ def open_reader(
     (default 1.0) before waiting again, to avoid ping-pong with an eager peer.
 
     Raises:
-        TypeError: ``decide`` returned neither :class:`Accept` nor :class:`Reject`.
+        TypeError: ``auto_confirm`` is not a ``bool``, or ``decide`` returned
+            neither :class:`Accept` nor :class:`Reject`.
+        ValueError: ``auto_confirm=True`` is combined with ``decide``.
         PeerDeclinedTransferError: The accepted outcome has no transfer.
         Plus everything :meth:`Connector.wait` and :meth:`Offer.accept` raise
         (except :class:`OfferLostError`, which is retried).
@@ -3266,6 +3446,7 @@ def open_reader(
         connect_api_url=connect_api_url,
         keepalive_interval=keepalive_interval,
         params=params,
+        auto_confirm=auto_confirm,
         _offer_sink=_offer_sink,
     )
 
@@ -3285,6 +3466,7 @@ def open_writer(
     write_buffer_size: int = 65536,
     transfer_buffer_multiplier: int = 10,
     auto_flush_delay: int | None = None,
+    auto_confirm: bool = False,
     _offer_sink: typing.Callable[[Offer | None], None] | None = None,
 ) -> typing.AsyncContextManager[AsyncWriter]:
     """Connect as the writer and open the data phase in one call.
@@ -3297,6 +3479,14 @@ def open_writer(
     (``offer.remaining()``), otherwise the server abandons the offer, which
     counts as a session loss; after a :class:`Reject` the loop pauses
     :data:`REJECT_REWAIT_DELAY` seconds before waiting again.
+
+    ``auto_confirm=True`` (default ``False``) saves the separate decision round
+    trip: a dispatched outcome from the wait opens the data phase directly and
+    a matched offer (including a liveness-only offer) is accepted with a bare
+    accept.  It requires ``decide is None`` (a decision needs
+    ``auto_confirm=False``; a liveness-only offer cannot be rejected); any
+    non-bool value raises :class:`TypeError` when the context manager is
+    entered, still before any network use.
     """
     data_options: dict[str, typing.Any] = {
         "content_type": content_type,
@@ -3317,6 +3507,7 @@ def open_writer(
         connect_api_url=connect_api_url,
         keepalive_interval=keepalive_interval,
         params=params,
+        auto_confirm=auto_confirm,
         _offer_sink=_offer_sink,
     )
 

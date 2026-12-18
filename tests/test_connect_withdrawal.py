@@ -250,6 +250,40 @@ async def test_rejected_is_the_answer_to_a_first_decision() -> None:
     assert problem.peer_reply == {"k": "v"}
 
 
+# ---------------------------------------------------------------------------
+# A liveness-only offer cannot be withdrawn
+# ---------------------------------------------------------------------------
+
+
+async def test_liveness_only_offer_is_not_withdrawable(
+    monkeypatch: pytest.MonkeyPatch,
+    fast_decision_repeats: None,
+) -> None:
+    async with ConnectStub(accept_window=1.0, accept_grace=1.0) as stub:
+        first = stub.peer("reader", PATH, confirm="auto")
+        first_task = asyncio.create_task(first.wait())
+        await until(lambda: len(stub.wait_requests) >= 1)
+        await asyncio.sleep(1.05)  # the auto peer is stale at match time
+        second = stub.peer("writer", PATH)
+        second_task = asyncio.create_task(second.wait())
+        raw_offer = await asyncio.wait_for(first_task, 3)
+
+        offer = _parse_offer(raw_offer, first.role)
+        assert offer.reject_url is None
+        cancel = asyncio.Event()
+        task = _accepted_task(stub, offer, cancel)
+
+        await until(lambda: len(stub.accept_requests) >= 1)
+        cancel.set()
+        result = await asyncio.wait_for(task, 3)
+
+        assert isinstance(result, _DecisionWithdrawn)
+        assert stub.reject_requests == []
+        # The explicit cancel detached the held liveness accept.
+        await until(lambda: stub.accept_requests[0].outcome == "detached")
+        await cancel_task(second_task)
+
+
 async def test_dropped_reject_is_repeated_and_accept_is_not(
     monkeypatch: pytest.MonkeyPatch,
     fast_decision_repeats: None,
